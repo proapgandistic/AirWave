@@ -4,7 +4,7 @@
   <p><strong>WiFi WPA2 安全测试自动化工具</strong></p>
   <p>
     <a href="https://github.com/proapgandistic/AirWave/releases">
-      <img src="https://img.shields.io/badge/release-v0.2.1-blue.svg" alt="Release">
+      <img src="https://img.shields.io/badge/release-v0.2.2-blue.svg" alt="Release">
     </a>
     <a href="https://github.com/proapgandistic/AirWave/blob/master/LICENSE">
       <img src="https://img.shields.io/badge/license-GPLv3-green.svg" alt="License">
@@ -184,6 +184,11 @@ AirWave/
 ```
 
 ## 版本历史
+
+### v0.2.2 (2026-12-04)
+- 新增 PocketTerm35 掌机适配：640×480 响应式布局、触屏交互、kiosk 启动脚本
+- 小屏下导航单行、表格可横滑、按钮触控目标 ≥36px
+- 补充 PocketTerm35 系统侧配置（I2C 触控 overlay + USB HID 键盘）
 
 ### v0.2.1 (2026-09-22)
 - 统一产品名 AirWave，新增 About 页面

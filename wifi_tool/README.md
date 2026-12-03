@@ -118,6 +118,36 @@ tail -f /tmp/wifi_tool.log
 sudo lsof -t -i :8000 | xargs sudo kill -9
 ```
 
+### 掌机模式（PocketTerm35，640×480 触屏）
+
+UI 已内置 `@media (max-width: 760px)` 适配，在 3.5 寸 640×480 屏上不需要改任何前端配置：顶部导航单行收起、卡片边距压到 8–10px、表格字号 11.5px 且可横向滑动、按钮最小 36–40px 触控目标、按下有反馈。
+
+全屏启动（不做开机自启）：
+
+```bash
+cd ~/Desktop/AirWave
+chmod +x airwave-kiosk.sh
+./airwave-kiosk.sh            # 默认 http://127.0.0.1:8000/
+```
+
+脚本会先等 8000 端口就绪，再用 Chromium kiosk 打开。关键参数是 `--force-device-scale-factor=1`：3.5 寸屏在 X 下 DPI 报告很高，不加这个参数 Chromium 会把 640×480 放大成 320×240 逻辑像素，界面会直接错位。
+
+PocketTerm35 系统侧（自刷镜像必须做，整机版已预配置）：
+
+```bash
+# /boot/config.txt（或 /boot/firmware/config.txt）末尾追加
+dtparam=i2c_arm=on
+dtoverlay=waveshare-35dpi-4b
+dtoverlay=waveshare-35dpi-5b
+dtoverlay=dwc2,dr_mode=host
+```
+
+再把官方 DTBO 包（`https://files.waveshare.com/wiki/common/3.5HDMI_E_DTBO.zip`）里的 `waveshare-35dpi-*.dtbo` 复制到 `/boot/overlays/`（Kali 的引导分区直接挂在 `/boot`）。
+
+- 触控：I2C 接口的 GT911 / FT6236，由上述 overlay 注册，出现 `/dev/input/event*` 即可用 `evtest` 验证。
+- 键盘：板载 RP2040 转 USB HID，免驱；亮度/音量键也走 RP2040，不进应用层。
+- 若触控方向/坐标不对，用 `xinput list` 找到设备后 `xinput map-to-output <id> <显示器名>` 校正。
+
 ### 开机自启（可选）
 
 ```bash

@@ -1342,6 +1342,79 @@ tr:hover { background: var(--bg3); }
   color: var(--text2);
   font-size: 12px;
 }
+
+/* ============================================================
+   PocketTerm35 适配：3.5" 640×480 触屏 + 物理键盘
+   - 触控目标 ≥ 36px，按下有反馈
+   - 小屏压缩边距/字号，表格可横向滑动
+   ============================================================ */
+button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: none; user-select: none; }
+.btn:active, .btn-sm:active, .tab:active {
+  transform: translateY(1px);
+  filter: brightness(0.88);
+}
+@media (hover: none) {
+  .tab:hover { background: transparent; color: var(--text2); }
+  .tab.active:hover { background: var(--accent2); color: #fff; }
+  .btn-primary:hover { background: var(--accent2); }
+  .btn-danger:hover { background: var(--red); }
+  .btn-ghost:hover { background: var(--bg3); }
+  tr:hover { background: transparent; }
+}
+@media (max-width: 760px) {
+  .header { padding: 7px 10px; gap: 6px; flex-wrap: wrap; }
+  .header h1 { font-size: 15px; gap: 6px; white-space: nowrap; }
+  .header h1 .dot { width: 8px; height: 8px; }
+  .tabs { flex: 1 1 auto; justify-content: flex-end; flex-wrap: wrap; gap: 3px; }
+  .tab {
+    padding: 7px 9px;
+    font-size: 12px;
+    min-height: 36px;
+    border-radius: 6px;
+  }
+  .container { padding: 8px; max-width: 100%; }
+  .card { padding: 10px; border-radius: 10px; margin-bottom: 10px; overflow-x: auto; }
+  .card-title { font-size: 14px; margin-bottom: 10px; gap: 6px; }
+  table { font-size: 11.5px; }
+  th {
+    padding: 6px 6px;
+    font-size: 10.5px;
+    letter-spacing: 0;
+    white-space: nowrap;
+  }
+  td { padding: 6px 6px; white-space: nowrap; }
+  td:nth-child(2) { white-space: normal; overflow-wrap: anywhere; max-width: 130px; }
+  td .btn-sm, .btn-sm { padding: 7px 10px; min-height: 34px; font-size: 12px; }
+  .btn { padding: 9px 13px; min-height: 40px; font-size: 13px; }
+  .status-box { padding: 8px 10px; font-size: 12px; margin-bottom: 10px; gap: 8px; }
+  .form-grid { grid-template-columns: 1fr; gap: 10px; }
+  .form-group label { font-size: 11px; }
+  .form-group input, .form-group select {
+    padding: 8px 10px;
+    font-size: 16px; /* 避免触屏聚焦时缩放 */
+  }
+  .log-box { padding: 10px; font-size: 11px; max-height: 240px; }
+  .result-card { padding: 14px; }
+  .result-card .ssid { font-size: 15px; }
+  .result-card .password { font-size: 24px; letter-spacing: 2px; margin: 10px 0; }
+  .result-card .meta { font-size: 11.5px; }
+  .known-grid { grid-template-columns: 1fr; gap: 10px; }
+  .known-card { padding: 12px; }
+  .known-card .k-ssid { font-size: 14px; }
+  .known-card .k-password { font-size: 18px; }
+  .known-card .k-del { top: 8px; right: 8px; font-size: 18px; padding: 6px 8px; }
+  .empty-state { padding: 24px 12px; }
+  .empty-state .icon { font-size: 32px; margin-bottom: 8px; }
+  .footer { padding: 12px; font-size: 11px; }
+  .badge { font-size: 10px; padding: 2px 6px; }
+}
+@media (max-height: 520px) {
+  .header { padding: 5px 8px; }
+  .tab { min-height: 32px; padding: 5px 9px; }
+  .container { padding: 6px; }
+  .card { padding: 8px; margin-bottom: 8px; }
+  .empty-state { padding: 16px 12px; }
+}
 </style>
 </head>
 <body>
