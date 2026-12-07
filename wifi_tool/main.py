@@ -92,10 +92,16 @@ def load_library() -> dict:
         if LIBRARY_FILE.exists():
             data = json.loads(LIBRARY_FILE.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("aps"), dict):
-                return {"version": 1, "updated_at": data.get("updated_at", ""), "aps": data["aps"]}
+                devices = data.get("devices")
+                return {
+                    "version": data.get("version", 1),
+                    "updated_at": data.get("updated_at", ""),
+                    "aps": data["aps"],
+                    "devices": devices if isinstance(devices, dict) else {},
+                }
     except Exception:
         pass
-    return {"version": 1, "updated_at": "", "aps": {}}
+    return {"version": 2, "updated_at": "", "aps": {}, "devices": {}}
 
 
 def save_library(lib: dict):
@@ -104,13 +110,228 @@ def save_library(lib: dict):
     os.replace(tmp, LIBRARY_FILE)
 
 
-def record_scan_to_library(aps: list, started_at: float, duration: int):
-    if not aps:
+def _probe_list(raw) -> list:
+    """把 airodump 的 Probed ESSIDs 规范成去重列表。"""
+    if isinstance(raw, str):
+        chunks = [raw]
+    elif isinstance(raw, (list, tuple)):
+        chunks = list(raw)
+    else:
+        return []
+    out = []
+    for chunk in chunks:
+        if chunk is None:
+            continue
+        for item in str(chunk).split(","):
+            s = item.strip()
+            if not s:
+                continue
+            low = s.lower()
+            if low in ("(not associated)", "not associated", "(hidden ssid)", "hidden ssid", "<any>", "(any)"):
+                continue
+            if s not in out:
+                out.append(s)
+    return out[:50]
+
+
+def _merge_probe_history(rec: dict, ssids: list, started_str: str, now_str: str):
+    """把本次探测到的 SSID 合并进设备/客户端记录，保留首末时间与次数。"""
+    ssids = _probe_list(ssids)
+    if not ssids:
+        return
+    hist = rec.get("probe_history")
+    if not isinstance(hist, list):
+        hist = []
+    idx = {str(h.get("ssid", "")): h for h in hist if isinstance(h, dict) and h.get("ssid")}
+    for ssid in ssids:
+        e = idx.get(ssid)
+        if e is None:
+            e = {"ssid": ssid, "count": 0, "first_seen": started_str, "last_seen": now_str}
+            hist.append(e)
+            idx[ssid] = e
+        e["count"] = int(e.get("count", 0) or 0) + 1
+        e["first_seen"] = min([x for x in (e.get("first_seen", ""), started_str) if x] or ["", started_str])
+        e["last_seen"] = max([x for x in (e.get("last_seen", ""), now_str) if x] or ["", now_str])
+    rec["probe_history"] = hist[-100:]
+    known = _probe_list(rec.get("probed_essids"))
+    for ssid in ssids:
+        if ssid not in known:
+            known.append(ssid)
+    rec["probed_essids"] = known[:50]
+
+
+def _device_default(mac: str, now_str: str) -> dict:
+    return {
+        "mac": mac,
+        "vendor": "",
+        "first_seen": now_str,
+        "last_seen": now_str,
+        "seen": 0,
+        "best_rssi": None,
+        "last_rssi": None,
+        "packets": 0,
+        "is_random": False,
+        "sta_first_seen": "",
+        "sta_last_seen": "",
+        "association": "none",
+        "current_bssid": "",
+        "current_essid": "",
+        "last_bssid": "",
+        "last_essid": "",
+        "first_associated_at": "",
+        "last_associated_at": "",
+        "last_unassociated_at": "",
+        "probed_essids": [],
+        "probe_history": [],
+        "probe_events": [],
+        "association_history": [],
+        "last_state": "none",
+        "updated_at": now_str,
+    }
+
+
+def _upsert_device(devices: dict, station: dict, ap_essid: str, started_str: str, now_str: str):
+    """把一条 Station 记录写入设备档案（已关联与未关联共用同一份历史）。"""
+    mac = str(station.get("mac") or "").strip().lower()
+    if not mac:
+        return
+    d = devices.get(mac)
+    if not isinstance(d, dict):
+        d = _device_default(mac, now_str)
+        devices[mac] = d
+    for f, default in _device_default(mac, now_str).items():
+        d.setdefault(f, default)
+
+    bssid = str(station.get("bssid") or "").strip()
+    assoc = station.get("association")
+    if assoc not in ("associated", "none"):
+        assoc = "associated" if bssid and bssid.lower() not in ("(not associated)", "not associated") else "none"
+    if assoc == "associated" and not bssid:
+        assoc = "none"
+
+    d["vendor"] = station.get("vendor") or d.get("vendor", "")
+    d["is_random"] = bool(station.get("is_random", d.get("is_random", False)))
+    first = str(station.get("sta_first_seen") or "").strip()
+    last = str(station.get("sta_last_seen") or "").strip()
+    if first:
+        d["sta_first_seen"] = first if not d.get("sta_first_seen") else min(d["sta_first_seen"], first)
+        d["first_seen"] = min([x for x in (d.get("first_seen", ""), first, started_str) if x])
+    else:
+        d["first_seen"] = min([x for x in (d.get("first_seen", ""), started_str) if x] or [started_str])
+    if last:
+        d["sta_last_seen"] = last if not d.get("sta_last_seen") else max(d["sta_last_seen"], last)
+    d["last_seen"] = max([x for x in (d.get("last_seen", ""), last, now_str) if x] or [now_str])
+    d["seen"] = int(d.get("seen", 0) or 0) + 1
+    try:
+        rssi = int(station.get("power", station.get("last_rssi", -99)))
+    except Exception:
+        rssi = -99
+    if rssi > -99:
+        d["last_rssi"] = rssi
+        d["best_rssi"] = max(int(d.get("best_rssi") or -999), rssi)
+    try:
+        d["packets"] = max(int(d.get("packets", 0) or 0), int(station.get("packets", 0) or 0))
+    except Exception:
+        pass
+
+    if assoc == "associated":
+        d["association"] = "associated"
+        d["current_bssid"] = bssid
+        d["current_essid"] = ap_essid or d.get("current_essid", "")
+        d["last_bssid"] = bssid
+        d["last_essid"] = ap_essid or d.get("last_essid", "")
+        d["last_associated_at"] = now_str
+        if not d.get("first_associated_at"):
+            d["first_associated_at"] = started_str
+    else:
+        d["association"] = "none"
+        d["current_bssid"] = ""
+        d["current_essid"] = ""
+        d["last_unassociated_at"] = now_str
+
+    state = d["association"]
+    if d.get("last_state") != state:
+        hist = d.get("association_history")
+        if not isinstance(hist, list):
+            hist = []
+        hist.append({"at": started_str, "state": state, "bssid": bssid, "essid": ap_essid or ""})
+        d["association_history"] = hist[-50:]
+        d["last_state"] = state
+
+    ssids = _probe_list(station.get("probed_essids"))
+    if ssids:
+        _merge_probe_history(d, ssids, started_str, now_str)
+        events = d.get("probe_events")
+        if not isinstance(events, list):
+            events = []
+        events.append({"at": started_str, "state": state, "bssid": bssid, "ssids": ssids})
+        d["probe_events"] = events[-200:]
+    d["updated_at"] = now_str
+
+
+def _merge_device_record(cur: dict, rec: dict):
+    """导入外部库时合并设备档案。"""
+    cur.setdefault("mac", rec.get("mac", ""))
+    cur["first_seen"] = min([x for x in (cur.get("first_seen", ""), rec.get("first_seen", "")) if x] or [""])
+    cur["last_seen"] = max([x for x in (cur.get("last_seen", ""), rec.get("last_seen", "")) if x] or [""])
+    cur["seen"] = max(int(cur.get("seen", 0) or 0), int(rec.get("seen", 0) or 0))
+    cur["packets"] = max(int(cur.get("packets", 0) or 0), int(rec.get("packets", 0) or 0))
+    cur["best_rssi"] = max(int(cur.get("best_rssi") or -999), int(rec.get("best_rssi") or -999))
+    if str(rec.get("last_seen", "")) >= str(cur.get("updated_at", "")):
+        cur["last_rssi"] = rec.get("last_rssi", cur.get("last_rssi"))
+    cur["vendor"] = cur.get("vendor") or rec.get("vendor", "")
+    cur["is_random"] = bool(cur.get("is_random") or rec.get("is_random"))
+    cur["association"] = rec.get("association", cur.get("association", "none"))
+    for f in ("current_bssid", "current_essid", "last_bssid", "last_essid",
+              "first_associated_at", "last_associated_at", "last_unassociated_at", "last_state"):
+        if rec.get(f):
+            cur[f] = rec[f]
+    known = _probe_list(cur.get("probed_essids"))
+    for s in _probe_list(rec.get("probed_essids")):
+        if s not in known:
+            known.append(s)
+    cur["probed_essids"] = known[:50]
+    hist = cur.get("probe_history") if isinstance(cur.get("probe_history"), list) else []
+    idx = {str(h.get("ssid", "")): h for h in hist if isinstance(h, dict) and h.get("ssid")}
+    for h in (rec.get("probe_history") or []):
+        if not isinstance(h, dict) or not h.get("ssid"):
+            continue
+        e = idx.get(str(h["ssid"]))
+        if e is None:
+            hist.append(dict(h))
+            idx[str(h["ssid"])] = hist[-1]
+        else:
+            e["count"] = max(int(e.get("count", 0) or 0), int(h.get("count", 0) or 0))
+            e["first_seen"] = min([x for x in (e.get("first_seen", ""), h.get("first_seen", "")) if x] or [""])
+            e["last_seen"] = max([x for x in (e.get("last_seen", ""), h.get("last_seen", "")) if x] or [""])
+    cur["probe_history"] = hist[-100:]
+    for f in ("probe_events", "association_history"):
+        a = cur.get(f) if isinstance(cur.get(f), list) else []
+        seen = json.dumps(a, ensure_ascii=False, sort_keys=True)
+        for e in (rec.get(f) or []):
+            if json.dumps([e], ensure_ascii=False, sort_keys=True) not in seen:
+                a.append(e)
+        cur[f] = a[-200:]
+    cur["updated_at"] = max(str(cur.get("updated_at", "")), str(rec.get("updated_at", "")))
+
+
+def record_scan_to_library(aps: list, started_at: float, duration: int, stations=None):
+    if not aps and not stations:
         return
     started_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started_at))
     now_str = time.strftime("%Y-%m-%d %H:%M:%S")
     with library_lock:
         lib = load_library()
+        if not isinstance(lib.get("devices"), dict):
+            lib["devices"] = {}
+
+        # 先建立 AP 的 SSID 索引，供设备档案记录“当前关联 AP”
+        ap_essids = {}
+        for ap in aps:
+            bssid = (ap.get("bssid") or "").strip()
+            if bssid:
+                ap_essids[bssid.lower()] = ap.get("essid", "")
+
         for ap in aps:
             bssid = (ap.get("bssid") or "").strip()
             if not bssid:
@@ -165,7 +386,10 @@ def record_scan_to_library(aps: list, started_at: float, duration: int):
                             "best_rssi": None, "last_rssi": None,
                             "packets": 0, "is_random": False,
                             "sta_first_seen": "", "sta_last_seen": "",
-                            "probed_essids": []}
+                            "probed_essids": [], "probe_history": []}
+                for f, default in (("probe_history", []), ("association", "associated"),
+                                   ("current_bssid", bssid), ("current_essid", rec.get("essid", ""))):
+                    crec.setdefault(f, default)
                 crec["vendor"] = c.get("vendor") or crec.get("vendor", "")
                 sta_first = str(c.get("sta_first_seen") or "").strip()
                 sta_last = str(c.get("sta_last_seen") or "").strip()
@@ -177,14 +401,9 @@ def record_scan_to_library(aps: list, started_at: float, duration: int):
                     crec["last_seen"] = max(str(crec.get("last_seen") or sta_last), sta_last, now_str)
                 else:
                     crec["last_seen"] = now_str
-                probed_raw = c.get("probed_essids") or []
-                if isinstance(probed_raw, str):
-                    probed_raw = [x.strip() for x in probed_raw.split(",") if x.strip()]
-                probed = list(crec.get("probed_essids") or [])
-                for p in probed_raw:
-                    if p and p not in probed:
-                        probed.append(p)
-                crec["probed_essids"] = probed[:30]
+                probed = _probe_list(c.get("probed_essids"))
+                if probed:
+                    _merge_probe_history(crec, probed, sta_first or started_str, sta_last or now_str)
                 crec["seen"] = int(crec.get("seen", 0)) + 1
                 try:
                     crssi = int(c.get("power", -99))
@@ -202,7 +421,54 @@ def record_scan_to_library(aps: list, started_at: float, duration: int):
                                  "lat": None, "lon": None, "alt": None, "accuracy": None,
                                  "client_count": len(cl_macs), "clients": cl_macs[:50]})
             rec["scans"] = rec["scans"][-200:]
+
+        # 统一设备档案：已关联客户端 + 未关联/探测中的 Station 都写进 devices
+        station_list = []
+        if stations:
+            station_list = [dict(s) for s in stations if isinstance(s, dict) and s.get("mac")]
+        if not station_list:
+            for ap in aps:
+                bssid = (ap.get("bssid") or "").strip()
+                for c in (ap.get("clients") or []):
+                    s = dict(c)
+                    s["bssid"] = bssid
+                    s["association"] = "associated"
+                    station_list.append(s)
+        # AP 客户端里的 Probe/首末时间补充到同 MAC 的 Station 记录
+        by_mac = {str(s.get("mac", "")).lower(): s for s in station_list}
+        for ap in aps:
+            bssid = (ap.get("bssid") or "").strip()
+            for c in (ap.get("clients") or []):
+                mac = str(c.get("mac", "")).lower()
+                s = by_mac.get(mac)
+                if s is None:
+                    s = dict(c)
+                    s["mac"] = mac
+                    s["bssid"] = bssid
+                    s["association"] = "associated"
+                    station_list.append(s)
+                    by_mac[mac] = s
+                else:
+                    s["bssid"] = bssid
+                    s["association"] = "associated"
+                    if not s.get("probed_essids"):
+                        s["probed_essids"] = c.get("probed_essids") or []
+                    for f in ("sta_first_seen", "sta_last_seen"):
+                        if not s.get(f) and c.get(f):
+                            s[f] = c[f]
+        seen_macs = set()
+        for s in station_list:
+            mac = str(s.get("mac", "")).strip().lower()
+            if not mac or mac in seen_macs:
+                continue
+            seen_macs.add(mac)
+            bssid = str(s.get("bssid") or "").strip()
+            st_first = str(s.get("sta_first_seen") or "").strip() or started_str
+            st_last = str(s.get("sta_last_seen") or "").strip() or now_str
+            _upsert_device(lib["devices"], s, ap_essids.get(bssid.lower(), ""), st_first, st_last)
+
         lib["updated_at"] = now_str
+        lib["version"] = max(int(lib.get("version", 1) or 1), 2)
         save_library(lib)
 
 
@@ -260,6 +526,20 @@ def merge_library(other: dict):
                     c["last_seen"] = max(c.get("last_seen", "") or "", crec.get("last_seen", "") or "")
                     cf = [x for x in (c.get("first_seen", ""), crec.get("first_seen", "")) if x]
                     c["first_seen"] = min(cf) if cf else ""
+        if not isinstance(lib.get("devices"), dict):
+            lib["devices"] = {}
+        for mac, drec in (other.get("devices") or {}).items():
+            if not isinstance(drec, dict):
+                continue
+            k = str(drec.get("mac") or mac).strip().lower()
+            if not k:
+                continue
+            cur = lib["devices"].get(k)
+            if not cur:
+                lib["devices"][k] = drec
+            else:
+                _merge_device_record(cur, drec)
+        lib["version"] = max(int(lib.get("version", 1) or 1), 2)
         lib["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
         save_library(lib)
 
@@ -462,7 +742,7 @@ def run_hashcat_stream(cfg: dict, ps_inner: str, timeout: int = 1800) -> str:
 # ============================================================
 # 全局状态
 # ============================================================
-scan_state: Dict[str, Any] = {"status": "idle", "aps": [], "started_at": None, "duration": 0}
+scan_state: Dict[str, Any] = {"status": "idle", "aps": [], "unassociated": [], "started_at": None, "duration": 0}
 attack_state: Dict[str, Any] = {"status": "idle", "log": [], "result": None, "target": None}
 ACTIVE_ATTACK_STATES = {
     "starting", "scanning_clients", "capturing", "converting",
@@ -612,14 +892,20 @@ def parse_airodump_csv(csv_file: str):
                     "clients": [],
                 })
         elif section == "station" and len(parts) >= 6 and parts[0] and parts[0] != "Station MAC":
-            sta_mac = parts[0]
-            # 本机 airodump 的 Station 段: MAC, First, Last, Power, #Packets, BSSID, Probed...
+            sta_mac = parts[0].strip()
+            # 本机 airodump 的 Station 段: MAC, First, Last, Power, #Packets, BSSID, Probed ESSIDs
             sta_power = parts[3] if len(parts) > 3 else ""
             sta_packets = parts[4] if len(parts) > 4 else "0"
-            sta_bssid = parts[5] if len(parts) > 5 else ""
+            sta_bssid = str(parts[5] if len(parts) > 5 else "").strip()
             sta_first = parts[1] if len(parts) > 1 else ""
             sta_last = parts[2] if len(parts) > 2 else ""
-            probed = ", ".join(x for x in parts[6:] if x.strip())
+            # Probed ESSIDs 可能是逗号分隔的多个字段，也可能被引号包住
+            probed_items = []
+            for part in parts[6:]:
+                for item in str(part).split(","):
+                    item = item.strip()
+                    if item and item not in probed_items:
+                        probed_items.append(item)
             try:
                 sta_pwr = int(sta_power)
             except Exception:
@@ -628,18 +914,20 @@ def parse_airodump_csv(csv_file: str):
                 sta_pkts = int(sta_packets)
             except Exception:
                 sta_pkts = 0
-            if sta_bssid and sta_bssid != "(not associated)":
-                stations.append({
-                    "mac": sta_mac,
-                    "power": sta_pwr,
-                    "packets": sta_pkts,
-                    "bssid": sta_bssid,
-                    "sta_first_seen": sta_first,
-                    "sta_last_seen": sta_last,
-                    "probed_essids": probed,
-                    "vendor": lookup_mac_vendor(sta_mac),
-                    "is_random": is_random_mac(sta_mac),
-                })
+            assoc = bool(sta_bssid) and sta_bssid.lower() not in ("(not associated)", "not associated")
+            stations.append({
+                "mac": sta_mac,
+                "power": sta_pwr,
+                "packets": sta_pkts,
+                "bssid": sta_bssid if assoc else "",
+                "association": "associated" if assoc else "none",
+                "raw_bssid": sta_bssid,
+                "sta_first_seen": sta_first,
+                "sta_last_seen": sta_last,
+                "probed_essids": probed_items,
+                "vendor": lookup_mac_vendor(sta_mac),
+                "is_random": is_random_mac(sta_mac),
+            })
     return aps, stations
 
 
@@ -766,13 +1054,15 @@ def local_wifi_macs(exclude_prefix: str = ""):
     return macs
 
 
-def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None):
+def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None, seed_unassoc=None):
     global scan_state, scan_stop_flag
     scan_stop_flag = False
     _wps_cache.clear()
     seed = [dict(a) for a in (seed_aps or []) if isinstance(a, dict) and a.get("bssid")]
+    seed_un = [dict(s) for s in (seed_unassoc or []) if isinstance(s, dict) and s.get("mac")]
     with state_lock:
-        scan_state = {"status": "scanning", "aps": seed, "started_at": time.time(), "duration": duration, "source": "live", "continuous": continuous}
+        scan_state = {"status": "scanning", "aps": seed, "unassociated": seed_un,
+                      "started_at": time.time(), "duration": duration, "source": "live", "continuous": continuous}
     start_time = scan_state["started_at"]
 
     try:
@@ -780,7 +1070,7 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None):
         with state_lock:
             _st = attack_state.get("status", "")
             if _st in ACTIVE_ATTACK_STATES or _st.startswith("deauth_round_"):
-                scan_state = {"status": "error", "aps": [],
+                scan_state = {"status": "error", "aps": [], "unassociated": [],
                               "error": "攻击进行中，请等攻击结束后再扫描（同一网卡不能同时抓包）",
                               "started_at": start_time, "duration": 0}
                 return
@@ -795,7 +1085,7 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None):
         mon = ensure_monitor(config)
         if not os.path.exists(f"/sys/class/net/{mon}"):
             with state_lock:
-                scan_state = {"status": "error", "aps": [],
+                scan_state = {"status": "error", "aps": [], "unassociated": [],
                               "error": f"monitor 接口 {mon} 不存在，请先用启动向导创建",
                               "started_at": start_time, "duration": 0}
             return
@@ -808,7 +1098,7 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None):
         refresh_interval = max(1, int(config.get("scan_refresh", 2)))
         aps_acc: Dict[str, Any] = {}
         st_acc: Dict[str, Any] = {}
-        # 继续扫描：把上一轮结果作为起点，不清空已发现的 AP / 客户端
+        # 继续扫描：把上一轮结果作为起点，不清空已发现的 AP / 客户端 / 未关联设备
         for ap_old in seed:
             k = ap_old["bssid"].lower()
             aps_acc[k] = ap_old
@@ -816,6 +1106,10 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None):
                 mac = (c.get("mac") or "").lower()
                 if mac:
                     st_acc[mac] = dict(c)
+        for s_old in seed_un:
+            mac = str(s_old.get("mac") or "").lower()
+            if mac:
+                st_acc[mac] = dict(s_old)
         wps_probed = False
 
         def _merge(aps_new, st_new):
@@ -849,7 +1143,10 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None):
         def _publish(elapsed):
             aps_list = list(aps_acc.values())
             for ap in aps_list:
-                ap["clients"] = [s for s in st_acc.values() if s["bssid"].lower() == ap["bssid"].lower()]
+                ap["clients"] = [
+                    s for s in st_acc.values()
+                    if str(s.get("bssid") or "").lower() == ap["bssid"].lower()
+                ]
                 ap["client_count"] = len(ap["clients"])
                 wps = _wps_cache.get(ap["bssid"].lower())
                 ap["wps"] = None if not wps else wps.get("wps")
@@ -857,8 +1154,15 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None):
                 ap["wps_locked"] = None if not wps else wps.get("wps_locked")
                 ap["wps_device"] = "" if not wps else wps.get("wps_device", "")
             aps_list.sort(key=lambda x: (x["client_count"] > 0, x["power"]), reverse=True)
+            unassoc = [
+                s for s in st_acc.values()
+                if not str(s.get("bssid") or "").strip()
+                or str(s.get("bssid") or "").strip().lower() in ("(not associated)", "not associated")
+            ]
             with state_lock:
                 scan_state["aps"] = aps_list
+                scan_state["unassociated"] = unassoc
+                scan_state["station_count"] = len(st_acc)
                 scan_state["elapsed"] = int(elapsed)
 
         band_seq = itertools.cycle(bands) if continuous else bands
@@ -894,14 +1198,19 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None):
         _publish(time.time() - start_time)
         aps = list(aps_acc.values())
         stations = list(st_acc.values())
+        unassoc = [
+            s for s in stations
+            if not str(s.get("bssid") or "").strip()
+            or str(s.get("bssid") or "").strip().lower() in ("(not associated)", "not associated")
+        ]
 
         aps.sort(key=lambda x: (x["client_count"] > 0, x["power"]), reverse=True)
 
         # 保存扫描结果到历史记录（用开始时间做文件名，记录开始/结束时间和真实时长）
         actual_duration = int(time.time() - start_time)
-        # 写入永久 WiFi 资源库（每次扫描一条记录，累计客户端）
+        # 写入永久 WiFi 资源库（每次扫描一条记录，累计客户端与 Probe 历史）
         try:
-            record_scan_to_library(aps, start_time, actual_duration)
+            record_scan_to_library(aps, start_time, actual_duration, stations=stations)
         except Exception:
             pass
         started_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start_time))
@@ -915,6 +1224,7 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None):
             "duration": actual_duration,
             "ap_count": len(aps),
             "aps": aps,
+            "unassociated": unassoc,
         }
         try:
             with open(scan_file, "w", encoding="utf-8") as f:
@@ -923,10 +1233,13 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None):
             pass
 
         with state_lock:
-            scan_state = {"status": "done", "aps": aps, "started_at": start_time, "duration": actual_duration, "source": "live", "scan_file": scan_file.name}
+            scan_state = {"status": "done", "aps": aps, "unassociated": unassoc,
+                          "started_at": start_time, "duration": actual_duration,
+                          "source": "live", "scan_file": scan_file.name}
     except Exception as e:
         with state_lock:
-            scan_state = {"status": "error", "aps": [], "error": str(e), "started_at": start_time, "duration": int(time.time() - start_time)}
+            scan_state = {"status": "error", "aps": [], "unassociated": [], "error": str(e),
+                          "started_at": start_time, "duration": int(time.time() - start_time)}
 
 
 # ============================================================
@@ -1830,7 +2143,12 @@ async def start_scan(req: Optional[ScanStartModel] = None):
     # 继续扫描不覆盖已有结果：把当前结果作为新扫描的种子
     with state_lock:
         prev_aps = list(scan_state.get("aps") or []) if continuous else []
-    t = threading.Thread(target=run_scan, args=(dur, continuous, prev_aps if prev_aps else None), daemon=True)
+        prev_unassoc = list(scan_state.get("unassociated") or []) if continuous else []
+    t = threading.Thread(target=run_scan,
+                         args=(dur, continuous,
+                               prev_aps if prev_aps else None,
+                               prev_unassoc if prev_unassoc else None),
+                         daemon=True)
     t.start()
     return {"ok": True}
 
@@ -1877,7 +2195,110 @@ async def library_search(q: str = ""):
         item["client_count"] = len(rec.get("clients") or {})
         items.append(item)
     items.sort(key=lambda x: x.get("last_seen", ""), reverse=True)
-    return {"ok": True, "count": len(items), "updated_at": lib.get("updated_at", ""), "items": items}
+    devices = _library_devices_with_fallback(lib)
+    unassoc_count = sum(1 for d in devices.values() if isinstance(d, dict) and d.get("association") != "associated")
+    return {"ok": True, "count": len(items), "device_count": len(devices),
+            "unassociated_count": unassoc_count,
+            "updated_at": lib.get("updated_at", ""), "items": items}
+
+
+def _library_devices_with_fallback(lib: dict) -> dict:
+    """设备档案优先用 devices；旧库没有 devices 时从 AP 客户端补一份。"""
+    devices = dict(lib.get("devices") or {})
+    for ap in (lib.get("aps") or {}).values():
+        if not isinstance(ap, dict):
+            continue
+        for mac, c in (ap.get("clients") or {}).items():
+            key = str(mac).lower()
+            if key in devices or not isinstance(c, dict):
+                continue
+            d = _device_default(key, c.get("last_seen") or c.get("sta_last_seen") or "")
+            d["vendor"] = c.get("vendor", "")
+            d["first_seen"] = c.get("first_seen") or c.get("sta_first_seen") or ""
+            d["last_seen"] = c.get("last_seen") or c.get("sta_last_seen") or ""
+            d["sta_first_seen"] = c.get("sta_first_seen", "")
+            d["sta_last_seen"] = c.get("sta_last_seen", "")
+            d["seen"] = c.get("seen", 0)
+            d["best_rssi"] = c.get("best_rssi")
+            d["last_rssi"] = c.get("last_rssi")
+            d["packets"] = c.get("packets", 0)
+            d["is_random"] = bool(c.get("is_random"))
+            d["association"] = "associated"
+            d["current_bssid"] = ap.get("bssid", "")
+            d["current_essid"] = ap.get("essid", "")
+            d["last_bssid"] = ap.get("bssid", "")
+            d["last_essid"] = ap.get("essid", "")
+            d["last_associated_at"] = c.get("last_seen", "")
+            d["association_history"] = [{"at": c.get("last_seen", ""), "state": "associated",
+                                        "bssid": ap.get("bssid", ""), "essid": ap.get("essid", "")}]
+            d["probed_essids"] = _probe_list(c.get("probed_essids"))
+            d["probe_history"] = [
+                {"ssid": s, "count": 0, "first_seen": c.get("first_seen", ""), "last_seen": c.get("last_seen", "")}
+                for s in d["probed_essids"]
+            ]
+            d["probe_events"] = []
+            devices[key] = d
+    return devices
+
+
+@app.get("/api/devices")
+async def list_devices(q: str = ""):
+    """列出所有设备档案（含已关联与未关联/探测中的设备）。"""
+    lib = load_library()
+    devices = _library_devices_with_fallback(lib)
+    ql = (q or "").strip().lower()
+    items = []
+    for d in devices.values():
+        if not isinstance(d, dict):
+            continue
+        if ql:
+            hay = " ".join([
+                str(d.get("mac", "")), str(d.get("vendor", "")),
+                str(d.get("current_essid", "")), str(d.get("last_essid", "")),
+                " ".join(_probe_list(d.get("probed_essids"))),
+            ]).lower()
+            if ql not in hay:
+                continue
+        item = dict(d)
+        item["association"] = item.get("association") or "none"
+        items.append(item)
+    items.sort(key=lambda x: x.get("last_seen", ""), reverse=True)
+    return {"ok": True, "count": len(items), "items": items}
+
+
+@app.get("/api/device")
+async def device_detail(mac: str):
+    """单个设备档案：当前关联状态 + Probe 历史 + 状态变化。"""
+    lib = load_library()
+    devices = _library_devices_with_fallback(lib)
+    key = (mac or "").strip().lower()
+    d = devices.get(key)
+    if not isinstance(d, dict):
+        # 扫描进行中还没入库时，直接从内存里的 scan_state 生成临时档案
+        with state_lock:
+            live = scan_state
+        now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+        started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(live.get("started_at") or time.time()))
+        stations = []
+        for s in (live.get("unassociated") or []):
+            if isinstance(s, dict) and str(s.get("mac") or "").strip().lower() == key:
+                stations.append((s, ""))
+        for ap in (live.get("aps") or []):
+            for cmac, c in ((ap.get("clients") or {}).items()):
+                if str(cmac).strip().lower() == key:
+                    c = dict(c)
+                    c.setdefault("bssid", ap.get("bssid"))
+                    c.setdefault("mac", cmac)
+                    c.setdefault("association", "associated")
+                    stations.append((c, ap.get("essid") or ""))
+        if stations:
+            tmp = {}
+            for s, essid in stations:
+                _upsert_device(tmp, s, essid, started, now_str)
+            d = tmp.get(key)
+    if not isinstance(d, dict):
+        return {"ok": False, "error": "没有这台设备的记录"}
+    return {"ok": True, "device": d}
 
 
 @app.get("/api/library/export")
@@ -1942,13 +2363,15 @@ async def load_scan(filename: str):
             scan_state = {
                 "status": "done",
                 "aps": data.get("aps", []),
+                "unassociated": data.get("unassociated", []),
                 "started_at": None,
                 "duration": data.get("duration", 0),
                 "source": "loaded",
                 "loaded_timestamp": data.get("timestamp", ""),
                 "scan_file": safe_name,
             }
-        return {"ok": True, "ap_count": len(data.get("aps", []))}
+        return {"ok": True, "ap_count": len(data.get("aps", [])),
+                "unassociated_count": len(data.get("unassociated", []))}
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -2089,7 +2512,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.6.2</title>
+<title>AirWave v0.6.3</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -2338,6 +2761,102 @@ tr:hover { background: var(--bg3); }
   padding: 4px;
 }
 .known-card .k-del:hover { color: var(--red); }
+.link-btn {
+  background: none;
+  border: none;
+  color: var(--accent);
+  cursor: pointer;
+  padding: 0;
+  font-family: monospace;
+  font-size: 11px;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.link-btn:hover { color: #79c0ff; }
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.68);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 9999;
+  padding: 16px;
+}
+.modal-overlay.open { display: flex; }
+.modal-card {
+  width: 100%;
+  max-width: 920px;
+  max-height: 90vh;
+  overflow-y: auto;
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 18px;
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.55);
+}
+.modal-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+.modal-head .modal-title { font-size: 16px; font-weight: 600; }
+.modal-close {
+  margin-left: auto;
+  background: var(--bg3);
+  border: 1px solid var(--border);
+  color: var(--text2);
+  border-radius: 8px;
+  width: 34px;
+  height: 34px;
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+}
+.detail-section {
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+  margin-top: 14px;
+}
+.detail-section h4 {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.detail-note {
+  font-size: 11px;
+  line-height: 1.7;
+  color: var(--text3);
+  background: var(--bg3);
+  border-left: 3px solid var(--border);
+  padding: 8px 10px;
+  border-radius: 0 6px 6px 0;
+  margin-bottom: 8px;
+}
+.detail-note.warn {
+  color: #fbbf24;
+  border-left-color: #f59e0b;
+  background: rgba(245, 158, 11, 0.08);
+}
+.detail-note.ok {
+  color: #4ade80;
+  border-left-color: #22c55e;
+  background: rgba(34, 197, 94, 0.08);
+}
+.detail-kv {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 8px 14px;
+  font-size: 12px;
+  color: var(--text2);
+}
+.detail-kv b { color: var(--text); font-weight: 500; }
 .empty-state {
   text-align: center;
   padding: 48px 24px;
@@ -2442,7 +2961,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.6.2</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.6.3</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -2482,6 +3001,20 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
         <div class="empty-state">
           <div class="icon">📡</div>
           <div>暂无数据，点击「开始扫描」</div>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>未关联 / 探测中的设备</span>
+        <span id="unassoc-count" style="margin-left:auto;font-size:12px;color:var(--text2);font-weight:normal;">0 台</span>
+      </div>
+      <div class="detail-note warn" style="margin-bottom:10px;">
+        这些设备当前<b>没有关联任何 AP</b>，只发 Probe Request 在寻找 WiFi。下面的 SSID 是它们在找的网络，<b>不是当前连接</b>。
+      </div>
+      <div id="unassoc-list">
+        <div class="empty-state" style="padding:24px;">
+          <div>本次扫描还没有捕获到未关联设备</div>
         </div>
       </div>
     </div>
@@ -2685,6 +3218,21 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
       </div>
       <div id="lib-list"></div>
     </div>
+    <div class="card">
+      <div class="card-title">
+        <span>设备档案</span>
+        <span id="lib-device-count" style="margin-left:auto;font-size:12px;color:var(--text2);font-weight:normal;">0 台</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+        <button id="lib-dev-un" class="btn btn-sm btn-primary" onclick="setLibDeviceFilter('unassociated')">只看未关联</button>
+        <button id="lib-dev-all" class="btn btn-sm btn-ghost" onclick="setLibDeviceFilter('all')">显示全部设备</button>
+        <span style="font-size:11px;color:var(--text3);">点击 MAC 或「档案」查看当前连接与 Probe 历史</span>
+      </div>
+      <div class="detail-note warn" style="margin-bottom:10px;">
+        Probe 历史里的 SSID 是设备主动寻找过的网络，<b>不代表当前连接</b>；当前连接状态单独标在每台设备上。
+      </div>
+      <div id="lib-device-list"></div>
+    </div>
   </div>
 
   <!-- 配置面板 -->
@@ -2816,7 +3364,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.6.2</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.6.3</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -2831,7 +3379,20 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 
 </div>
 
-<div class="footer">AirWave v0.6.2 · 仅供学习与授权测试使用</div>
+<div id="device-modal" class="modal-overlay" onclick="closeDeviceModal(event)">
+  <div class="modal-card" onclick="event.stopPropagation()">
+    <div class="modal-head">
+      <div>
+        <div class="modal-title">设备档案</div>
+        <div id="device-modal-sub" style="font-size:11px;color:var(--text3);margin-top:3px;"></div>
+      </div>
+      <button class="modal-close" onclick="closeDeviceModal()" aria-label="关闭">×</button>
+    </div>
+    <div id="device-modal-body"></div>
+  </div>
+</div>
+
+<div class="footer">AirWave v0.6.3 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -2889,7 +3450,11 @@ async function startScan(continuous) {
   document.getElementById('scan-info').textContent = continuous ? '持续扫描中（不停），点「停止扫描」结束并入库' : '扫描一次，完成后自动写入资源库';
   document.getElementById('scan-status').className = 'status-box status-running';
   document.getElementById('scan-status').innerHTML = '<span class="spinner"></span> ' + (continuous ? '正在继续扫描（保留已有结果）...' : '正在扫描周围 WiFi...');
-  if (!continuous) document.getElementById('ap-list').innerHTML = '';
+  if (!continuous) {
+    document.getElementById('ap-list').innerHTML = '';
+    document.getElementById('unassoc-list').innerHTML = '<div class="empty-state" style="padding:24px;"><div>正在扫描...</div></div>';
+    document.getElementById('unassoc-count').textContent = '0 台';
+  }
   const dur = parseInt(document.getElementById('cfg-scan')?.value) || 45;
   try {
     const prev = await (await fetch('/api/scan/status', {cache: 'no-store'})).json();
@@ -2981,6 +3546,7 @@ async function pollScan() {
     const apCount = data.aps ? data.aps.length : 0;
     document.getElementById('scan-info').textContent = '已扫描 ' + elapsed + ' 秒 / 发现 ' + apCount + ' 个 AP' + (data.continuous ? ' · 持续模式（点停止结束并入库）' : '（实时刷新）');
     if (data.aps && data.aps.length) renderAPs(data.aps);
+    renderUnassociated(data.unassociated || []);
   } else if (data.status === 'done') {
     clearInterval(scanPoller);
     isScanning = false;
@@ -2991,6 +3557,7 @@ async function pollScan() {
     const cont = document.getElementById('scan-cont-btn');
     if (cont) cont.disabled = false;
     renderAPs(data.aps);
+    renderUnassociated(data.unassociated || []);
     if (data.source === 'loaded') {
       document.getElementById('scan-status').className = 'status-box status-success';
       document.getElementById('scan-status').innerHTML = '已加载历史扫描结果（' + (data.loaded_timestamp || '') + '），共 ' + data.aps.length + ' 个 AP';
@@ -3011,6 +3578,7 @@ async function pollScan() {
     if (cont) cont.disabled = false;
     document.getElementById('scan-status').className = 'status-box status-failed';
     document.getElementById('scan-status').textContent = '扫描失败: ' + (data.error || '');
+    renderUnassociated([]);
   }
 }
 
@@ -3026,6 +3594,8 @@ function esc(s) {
 
 // ---- WiFi 资源库 ----
 let libItems = [];
+let libDevices = [];
+let libDeviceFilter = 'unassociated';
 let libSortField = 'last_seen';
 let libSortDir = 'desc';
 let libView = 'cards';
@@ -3068,7 +3638,7 @@ function clientDetailTable(clients) {
     probed = probed || '—';
     const rand = c.is_random ? ' <span class="badge" style="background:rgba(250,204,21,0.15);color:#facc15;font-size:9px;padding:0 4px;">随机MAC</span>' : '';
     rows += '<tr>'
-      + '<td style="font-family:monospace;font-size:11px;white-space:nowrap;">' + esc(c.mac) + rand + '</td>'
+      + '<td style="font-family:monospace;font-size:11px;white-space:nowrap;"><button class="link-btn" onclick="openDeviceDetail(\'' + esc(c.mac) + '\')">' + esc(c.mac) + '</button>' + rand + '</td>'
       + '<td style="font-size:11px;color:var(--text2);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(c.vendor || '') + '">' + esc(c.vendor || '未知') + '</td>'
       + '<td style="font-size:11px;white-space:nowrap;"><span style="color:' + rssiColor(best) + '">' + (best === null || best === undefined ? '—' : best) + '</span>'
       + ' / <span style="color:' + rssiColor(last) + '">' + (last === null || last === undefined ? '—' : last) + '</span> dBm</td>'
@@ -3076,23 +3646,35 @@ function clientDetailTable(clients) {
       + '<td style="font-size:11px;">' + (c.seen === undefined ? '—' : c.seen) + '</td>'
       + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(c.sta_first_seen || c.first_seen || '—') + '</td>'
       + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(c.sta_last_seen || c.last_seen || '—') + '</td>'
-      + '<td style="font-size:10px;color:var(--text2);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(probed) + '">' + esc(probed) + '</td>'
+      + '<td><span class="badge badge-green" style="font-size:10px;">已关联</span></td>'
+      + '<td style="font-size:10px;color:#fbbf24;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(probed) + '">' + esc(probed) + '</td>'
+      + '<td><button class="btn btn-sm btn-ghost" onclick="openDeviceDetail(\'' + esc(c.mac) + '\')">档案</button></td>'
       + '</tr>';
   });
-  return '<div style="overflow-x:auto;margin-top:8px;">'
-    + '<table style="margin:0;min-width:760px;"><thead><tr>'
-    + '<th>客户端 MAC</th><th>厂商</th><th>信号 最强/最近</th><th>包数</th><th>观测</th><th>首次</th><th>最近</th><th>探测过的 SSID</th>'
+  return '<div class="detail-note warn" style="margin-top:8px;">下表是<b>已关联到当前 AP</b> 的客户端；最后一列是它们主动寻找过的 SSID，<b>不是当前连接</b>。</div>'
+    + '<div style="overflow-x:auto;margin-top:8px;">'
+    + '<table style="margin:0;min-width:980px;"><thead><tr>'
+    + '<th>客户端 MAC</th><th>厂商</th><th>信号 最强/最近</th><th>包数</th><th>观测</th><th>首次</th><th>最近</th><th>当前状态</th><th>Probe 历史（非当前连接）</th><th>档案</th>'
     + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 
 async function loadLibrary() {
   const q = document.getElementById('lib-q').value.trim();
-  const r = await fetch('/api/library?q=' + encodeURIComponent(q), {cache: 'no-store'});
+  const [r, devR] = await Promise.all([
+    fetch('/api/library?q=' + encodeURIComponent(q), {cache: 'no-store'}),
+    fetch('/api/devices?q=' + encodeURIComponent(q), {cache: 'no-store'})
+  ]);
   const d = await r.json();
+  const dev = await devR.json();
   libItems = d.items || [];
+  libDevices = dev.items || [];
   document.getElementById('lib-updated').textContent = '永久保存 · 更新于 ' + (d.updated_at || '—');
-  document.getElementById('lib-status').textContent = (q ? ('匹配 ' + libItems.length + ' 个 BSSID') : ('共 ' + libItems.length + ' 个 BSSID'));
+  const base = q ? ('匹配 ' + libItems.length + ' 个 BSSID') : ('共 ' + libItems.length + ' 个 BSSID');
+  document.getElementById('lib-status').textContent = base
+    + ' · 设备档案 ' + libDevices.length + ' 台（未关联 '
+    + libDevices.filter(x => (x.association || 'none') !== 'associated').length + ' 台）';
   renderLibrary();
+  renderLibraryDevices();
 }
 
 function setLibSort(field) {
@@ -3114,6 +3696,159 @@ function setTopoMode(mode) {
   topoMode = mode;
   renderTopology();
 }
+
+function setLibDeviceFilter(filter) {
+  libDeviceFilter = filter;
+  renderLibraryDevices();
+}
+
+function renderLibraryDevices() {
+  const unBtn = document.getElementById('lib-dev-un');
+  const allBtn = document.getElementById('lib-dev-all');
+  if (unBtn) unBtn.className = 'btn btn-sm ' + (libDeviceFilter === 'unassociated' ? 'btn-primary' : 'btn-ghost');
+  if (allBtn) allBtn.className = 'btn btn-sm ' + (libDeviceFilter === 'all' ? 'btn-primary' : 'btn-ghost');
+  const all = [...libDevices].sort((a, b) => String(b.last_seen || '') > String(a.last_seen || '') ? 1 : -1);
+  const list = libDeviceFilter === 'unassociated'
+    ? all.filter(d => (d.association || 'none') !== 'associated')
+    : all;
+  const countEl = document.getElementById('lib-device-count');
+  if (countEl) countEl.textContent = list.length + ' 台' + (libDeviceFilter === 'unassociated' ? '未关联' : '');
+  const box = document.getElementById('lib-device-list');
+  if (!box) return;
+  if (!list.length) {
+    box.innerHTML = '<div class="empty-state" style="padding:24px;"><div class="icon">📡</div><div>没有符合当前筛选的设备档案，先继续扫描</div></div>';
+    return;
+  }
+  let html = '<div style="overflow-x:auto;"><table style="min-width:900px;"><thead><tr>'
+    + '<th>设备 MAC</th><th>当前状态</th><th>厂商</th><th>信号</th><th>包数</th><th>首次</th><th>最近</th><th>Probe 历史（非当前连接）</th><th>档案</th>'
+    + '</tr></thead><tbody>';
+  list.forEach(d => {
+    const assoc = (d.association || 'none') === 'associated';
+    const stateBadge = assoc
+      ? '<span class="badge badge-green" style="font-size:10px;">已关联</span>'
+      : '<span class="badge badge-yellow" style="font-size:10px;">未关联 / 探测中</span>';
+    const ap = assoc
+      ? esc((d.current_essid || '(隐藏 SSID)') + ' · ' + (d.current_bssid || ''))
+      : '<span style="color:var(--text3);">当前没有连接任何 AP</span>';
+    let probed = d.probed_essids;
+    if (Array.isArray(probed)) probed = probed.join(', ');
+    probed = probed || '—';
+    const sig = d.best_rssi !== null && d.best_rssi !== undefined ? d.best_rssi : d.last_rssi;
+    const rand = d.is_random ? ' <span class="badge badge-yellow" style="font-size:9px;">随机MAC</span>' : '';
+    html += '<tr>'
+      + '<td style="font-family:monospace;font-size:11px;white-space:nowrap;"><button class="link-btn" onclick="openDeviceDetail(\'' + esc(d.mac) + '\')">' + esc(d.mac) + '</button>' + rand + '</td>'
+      + '<td style="font-size:11px;white-space:nowrap;">' + stateBadge + '<div style="font-size:10px;color:var(--text3);margin-top:3px;">' + ap + '</div></td>'
+      + '<td style="font-size:11px;color:var(--text2);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(d.vendor || '未知') + '</td>'
+      + '<td><span class="badge" style="background:' + rssiBg(sig) + ';color:' + rssiTone(sig) + ';font-size:10px;">' + (sig === null || sig === undefined ? '—' : sig) + ' dBm</span></td>'
+      + '<td style="font-size:11px;font-family:monospace;">' + (d.packets || 0) + '</td>'
+      + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(d.sta_first_seen || d.first_seen || '—') + '</td>'
+      + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(d.sta_last_seen || d.last_seen || '—') + '</td>'
+      + '<td style="font-size:10px;color:#fbbf24;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(probed) + '">' + esc(probed) + '</td>'
+      + '<td><button class="btn btn-sm btn-ghost" onclick="openDeviceDetail(\'' + esc(d.mac) + '\')">档案</button></td>'
+      + '</tr>';
+  });
+  box.innerHTML = html + '</tbody></table></div>';
+}
+
+function closeDeviceModal(event) {
+  if (event && event.target && event.target.id !== 'device-modal') return;
+  const m = document.getElementById('device-modal');
+  if (m) m.classList.remove('open');
+}
+
+function openDeviceDetail(mac) {
+  const m = document.getElementById('device-modal');
+  const body = document.getElementById('device-modal-body');
+  const sub = document.getElementById('device-modal-sub');
+  if (!m || !body) return;
+  m.classList.add('open');
+  body.innerHTML = '<div style="color:var(--text2);padding:18px;">读取设备档案...</div>';
+  fetch('/api/device?mac=' + encodeURIComponent(mac), {cache: 'no-store'})
+    .then(r => r.json())
+    .then(d => {
+      if (!d.ok) {
+        body.innerHTML = '<div class="detail-note warn">' + esc(d.error || '没有记录') + '</div>';
+        return;
+      }
+      const dev = d.device || {};
+      if (sub) sub.textContent = '数据来自永久资源库；当前状态与 Probe 历史分开显示';
+      const assoc = (dev.association || 'none') === 'associated';
+      const sig = dev.best_rssi !== null && dev.best_rssi !== undefined ? dev.best_rssi : dev.last_rssi;
+      const stateBadge = assoc
+        ? '<span class="badge badge-green">当前已关联</span>'
+        : '<span class="badge badge-yellow">当前未关联（仅探测）</span>';
+      const rand = dev.is_random ? ' <span class="badge badge-yellow" style="font-size:10px;">随机 MAC</span>' : '';
+      const current = assoc
+        ? '<div class="detail-note ok"><b>当前关联 AP：</b>' + esc(dev.current_essid || '(隐藏 SSID)')
+          + ' <span style="font-family:monospace;">' + esc(dev.current_bssid || '') + '</span>'
+          + '<br>最近确认：' + esc(dev.last_associated_at || '—') + '</div>'
+        : '<div class="detail-note warn"><b>当前未关联任何 AP。</b>这台设备只在发送 Probe Request 寻找网络；下面列出的 SSID 不能当作它现在连接的网络。</div>';
+      let hist = dev.probe_history;
+      if (!Array.isArray(hist) || !hist.length) {
+        hist = (Array.isArray(dev.probed_essids) ? dev.probed_essids : []).map(s => ({
+          ssid: s, count: '—', first_seen: dev.first_seen || '—', last_seen: dev.last_seen || '—'
+        }));
+      }
+      let probeTable = '<div class="detail-note" style="border-left-color:#64748b;">没有捕获到 Probe Request。已关联设备通常不再探测；未关联设备也可能因扫描时长不足没有出现。</div>';
+      if (hist.length) {
+        let rows = '';
+        hist.forEach(h => {
+          rows += '<tr><td style="font-size:12px;">' + esc(h.ssid) + '</td>'
+            + '<td style="font-size:11px;">' + esc(h.count === undefined ? '—' : h.count) + '</td>'
+            + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(h.first_seen || '—') + '</td>'
+            + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(h.last_seen || '—') + '</td></tr>';
+        });
+        probeTable = '<div class="detail-note warn">以下 SSID 是这台设备<b>主动寻找过</b>的网络，可能是它保存过的家/公司/酒店 WiFi，<b>不代表当前连接</b>。</div>'
+          + '<div style="overflow-x:auto;"><table style="min-width:560px;"><thead><tr>'
+          + '<th>探测过的 SSID</th><th>次数</th><th>首次探测</th><th>最近探测</th>'
+          + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+      }
+      let assocRows = '';
+      (dev.association_history || []).slice(-10).forEach(h => {
+        const isAssoc = (h.state || 'none') === 'associated';
+        assocRows += '<tr><td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(h.at || '—') + '</td>'
+          + '<td>' + (isAssoc ? '<span class="badge badge-green" style="font-size:10px;">已关联</span>' : '<span class="badge badge-yellow" style="font-size:10px;">未关联</span>') + '</td>'
+          + '<td style="font-size:11px;">' + esc(isAssoc ? ((h.essid || '(隐藏 SSID)') + ' · ' + (h.bssid || '')) : '—') + '</td></tr>';
+      });
+      let eventRows = '';
+      (dev.probe_events || []).slice(-20).reverse().forEach(e => {
+        const ssids = Array.isArray(e.ssids) ? e.ssids.join(', ') : String(e.ssids || '');
+        eventRows += '<tr><td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(e.at || '—') + '</td>'
+          + '<td style="font-size:10px;">' + ((e.state || 'none') === 'associated' ? '已关联' : '未关联') + '</td>'
+          + '<td style="font-size:11px;color:#fbbf24;">' + esc(ssids || '—') + '</td></tr>';
+      });
+      body.innerHTML =
+        '<div class="modal-head" style="margin-bottom:8px;">'
+        + '<div><span style="font-family:monospace;font-size:14px;color:var(--accent);">' + esc(dev.mac || mac) + '</span>' + rand
+        + '<div style="font-size:11px;color:var(--text2);margin-top:4px;">' + esc(dev.vendor || '未知厂商') + '</div></div>'
+        + '<div style="margin-left:auto;">' + stateBadge + '</div></div>'
+        + '<div class="detail-section" style="border-top:none;padding-top:0;margin-top:0;">'
+        + '<h4>当前连接状态</h4>' + current
+        + '<div class="detail-kv">'
+        + '<span>首次发现 <b>' + esc(dev.first_seen || '—') + '</b></span>'
+        + '<span>最近发现 <b>' + esc(dev.last_seen || '—') + '</b></span>'
+        + '<span>观测次数 <b>' + (dev.seen || 0) + '</b></span>'
+        + '<span>包数 <b>' + (dev.packets || 0) + '</b></span>'
+        + '<span>最强信号 <b style="color:' + rssiTone(sig) + ';">' + (sig === null || sig === undefined ? '—' : sig) + ' dBm</b></span>'
+        + '<span>最近信号 <b>' + (dev.last_rssi === null || dev.last_rssi === undefined ? '—' : dev.last_rssi) + ' dBm</b></span>'
+        + '</div></div>'
+        + '<div class="detail-section"><h4>Probe 历史 <span class="badge badge-yellow" style="font-size:10px;">非当前连接</span></h4>'
+        + probeTable + '</div>'
+        + '<div class="detail-section"><h4>关联状态变化</h4>'
+        + (assocRows ? '<div style="overflow-x:auto;"><table style="min-width:520px;"><thead><tr><th>时间</th><th>状态</th><th>AP</th></tr></thead><tbody>' + assocRows + '</tbody></table></div>' : '<div class="detail-note">还没有状态变化记录。</div>')
+        + '</div>'
+        + '<div class="detail-section"><h4>最近探测事件</h4>'
+        + (eventRows ? '<div style="overflow-x:auto;"><table style="min-width:560px;"><thead><tr><th>时间</th><th>当时状态</th><th>探测 SSID</th></tr></thead><tbody>' + eventRows + '</tbody></table></div>' : '<div class="detail-note">还没有 Probe 事件记录。</div>')
+        + '</div>';
+    })
+    .catch(e => {
+      body.innerHTML = '<div class="detail-note warn">读取失败：' + esc(String(e)) + '</div>';
+    });
+}
+
+document.addEventListener('keydown', function(e) {
+  if (e.key === 'Escape') closeDeviceModal();
+});
 
 function renderLibrary() {
   const cardsBtn = document.getElementById('lib-view-cards');
@@ -3200,15 +3935,37 @@ function buildDevices(items) {
       d.seen += Number(c.seen) || 0;
     });
   });
+  // 未关联/探测中的设备也进入拓扑，避免只有 AP 客户端才显示
+  (libDevices || []).forEach(dev => {
+    const mac = String(dev.mac || '').toLowerCase();
+    if (!mac) return;
+    let d = map.get(mac);
+    if (!d) {
+      d = {mac: mac, vendor: dev.vendor || '', aps: [], first_seen: dev.first_seen || '', last_seen: dev.last_seen || '', seen: 0};
+      map.set(mac, d);
+    }
+    d.vendor = d.vendor || dev.vendor || '';
+    d.first_seen = d.first_seen || dev.first_seen || '';
+    d.last_seen = dev.last_seen || d.last_seen || '';
+    d.seen = Math.max(d.seen, Number(dev.seen) || 0);
+    if (dev.best_rssi !== null && dev.best_rssi !== undefined) d.best_rssi = dev.best_rssi;
+    d.association = dev.association || (d.aps.length ? 'associated' : 'none');
+    d.current_bssid = dev.current_bssid || '';
+    d.current_essid = dev.current_essid || '';
+    d.probed_essids = dev.probed_essids || [];
+  });
   return Array.from(map.values());
 }
 
 function deviceTopologySvg(d) {
   const shown = d.aps.slice(0, 8);
   const rowH = 46;
-  const h = Math.max(90, shown.length * rowH + 20);
-  const cy = Math.round(h / 2);
+  const h = shown.length ? Math.max(90, shown.length * rowH + 20) : 130;
+  const cy = shown.length ? Math.round(h / 2) : 92;
   let s = '<svg viewBox="0 0 680 ' + h + '" style="width:100%;max-width:700px;height:auto;display:block;margin-top:8px;">';
+  if (!shown.length) {
+    s += '<text x="340" y="34" text-anchor="middle" font-size="11" fill="#fbbf24">未关联任何 AP（当前只在 Probe 探测）</text>';
+  }
   shown.forEach((ap, i) => {
     const ay = 24 + i * rowH;
     const color = rssiTone(ap.rssi);
@@ -3409,6 +4166,43 @@ function signalBars(power) {
   }
   html += '</div>';
   return html;
+}
+
+function renderUnassociated(stations) {
+  const list = [...(stations || [])].sort((a, b) => {
+    const av = Number(a.power !== undefined ? a.power : a.last_rssi) || -999;
+    const bv = Number(b.power !== undefined ? b.power : b.last_rssi) || -999;
+    return bv - av;
+  });
+  const countEl = document.getElementById('unassoc-count');
+  if (countEl) countEl.textContent = list.length + ' 台';
+  const box = document.getElementById('unassoc-list');
+  if (!box) return;
+  if (!list.length) {
+    box.innerHTML = '<div class="empty-state" style="padding:24px;"><div>本次扫描还没有捕获到未关联设备</div></div>';
+    return;
+  }
+  let rows = '';
+  list.forEach(s => {
+    let probed = s.probed_essids;
+    if (Array.isArray(probed)) probed = probed.join(', ');
+    probed = probed || '—';
+    const pwr = s.power !== undefined ? s.power : s.last_rssi;
+    const rand = s.is_random ? ' <span class="badge badge-yellow" style="font-size:9px;">随机MAC</span>' : '';
+    rows += '<tr>'
+      + '<td style="font-family:monospace;font-size:11px;white-space:nowrap;"><button class="link-btn" onclick="openDeviceDetail(\'' + esc(s.mac) + '\')">' + esc(s.mac) + '</button>' + rand + '</td>'
+      + '<td style="font-size:11px;color:var(--text2);">' + esc(s.vendor || '未知') + '</td>'
+      + '<td><span class="badge" style="background:' + rssiBg(pwr) + ';color:' + rssiTone(pwr) + ';font-size:10px;">' + (pwr === null || pwr === undefined ? '—' : pwr) + ' dBm</span></td>'
+      + '<td style="font-size:11px;font-family:monospace;">' + (s.packets || 0) + '</td>'
+      + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(s.sta_first_seen || '—') + '</td>'
+      + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(s.sta_last_seen || '—') + '</td>'
+      + '<td style="font-size:10px;color:#fbbf24;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(probed) + '">' + esc(probed) + '</td>'
+      + '<td><button class="btn btn-sm btn-ghost" onclick="openDeviceDetail(\'' + esc(s.mac) + '\')">档案</button></td>'
+      + '</tr>';
+  });
+  box.innerHTML = '<div style="overflow-x:auto;"><table style="min-width:860px;"><thead><tr>'
+    + '<th>设备 MAC</th><th>厂商</th><th>信号</th><th>包数</th><th>首次</th><th>最近</th><th>Probe 历史（非当前连接）</th><th>档案</th>'
+    + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 
 function renderAPs(aps) {
@@ -3935,10 +4729,11 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.6.2 已启动")
+    print("  AirWave v0.6.3 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")
     print("=" * 55)
     uvicorn.run(app, host="0.0.0.0", port=8000)
+
 
