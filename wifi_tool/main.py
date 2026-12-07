@@ -719,12 +719,13 @@ def local_wifi_macs(exclude_prefix: str = ""):
     return macs
 
 
-def run_scan(duration: int = 20, continuous: bool = False):
+def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None):
     global scan_state, scan_stop_flag
     scan_stop_flag = False
     _wps_cache.clear()
+    seed = [dict(a) for a in (seed_aps or []) if isinstance(a, dict) and a.get("bssid")]
     with state_lock:
-        scan_state = {"status": "scanning", "aps": [], "started_at": time.time(), "duration": duration, "source": "live", "continuous": continuous}
+        scan_state = {"status": "scanning", "aps": seed, "started_at": time.time(), "duration": duration, "source": "live", "continuous": continuous}
     start_time = scan_state["started_at"]
 
     try:
@@ -760,6 +761,14 @@ def run_scan(duration: int = 20, continuous: bool = False):
         refresh_interval = max(1, int(config.get("scan_refresh", 2)))
         aps_acc: Dict[str, Any] = {}
         st_acc: Dict[str, Any] = {}
+        # 继续扫描：把上一轮结果作为起点，不清空已发现的 AP / 客户端
+        for ap_old in seed:
+            k = ap_old["bssid"].lower()
+            aps_acc[k] = ap_old
+            for c in (ap_old.get("clients") or []):
+                mac = (c.get("mac") or "").lower()
+                if mac:
+                    st_acc[mac] = dict(c)
         wps_probed = False
 
         def _merge(aps_new, st_new):
@@ -1641,7 +1650,7 @@ class AttackModel(BaseModel):
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
-    return HTML_PAGE
+    return HTMLResponse(content=HTML_PAGE, headers={"Cache-Control": "no-store, max-age=0"})
 
 
 @app.get("/api/config")
@@ -1762,7 +1771,10 @@ async def start_scan(req: Optional[ScanStartModel] = None):
         dur = 0 if continuous else int(req.duration)
     else:
         dur = 0 if continuous else int(config.get("scan_duration", 45))
-    t = threading.Thread(target=run_scan, args=(dur, continuous), daemon=True)
+    # 继续扫描不覆盖已有结果：把当前结果作为新扫描的种子
+    with state_lock:
+        prev_aps = list(scan_state.get("aps") or []) if continuous else []
+    t = threading.Thread(target=run_scan, args=(dur, continuous, prev_aps if prev_aps else None), daemon=True)
     t.start()
     return {"ok": True}
 
@@ -1791,6 +1803,16 @@ async def library_search(q: str = ""):
             rec["frequency"] = channel_to_frequency(rec.get("channel", ""))
         if not rec.get("auth_mode"):
             rec["auth_mode"] = build_auth_mode(rec.get("privacy", ""), rec.get("cipher", ""), rec.get("authentication", ""))
+        scans = rec.get("scans") or []
+        # 旧版/外部导入记录可能只有 scans，没有聚合字段，这里回退计算
+        if not rec.get("first_seen") and scans:
+            rec["first_seen"] = min((s.get("at", "") for s in scans if s.get("at")), default="")
+        if not rec.get("last_seen") and scans:
+            rec["last_seen"] = max((s.get("at", "") for s in scans if s.get("at")), default="")
+        if not rec.get("scan_count"):
+            rec["scan_count"] = len(scans)
+        if not rec.get("total_scan_seconds"):
+            rec["total_scan_seconds"] = sum(int(s.get("duration", 0) or 0) for s in scans)
         item = dict(rec)
         item["client_count"] = len(rec.get("clients") or {})
         items.append(item)
@@ -2007,7 +2029,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.4.2</title>
+<title>AirWave v0.5.0</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -2360,7 +2382,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.4.2</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.5.0</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -2576,6 +2598,15 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
         <input type="file" id="lib-file" accept=".json,application/json" style="display:none" onchange="importLibrary(this)">
       </div>
       <div id="lib-status" style="font-size:12px;color:var(--text2);margin-bottom:10px;"></div>
+      <div id="lib-sortbar" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
+        <span style="font-size:11px;color:var(--text3);">排序</span>
+        <button class="btn btn-sm btn-ghost lib-sort" data-field="first_seen" data-label="首次发现" onclick="setLibSort('first_seen')">首次发现</button>
+        <button class="btn btn-sm btn-ghost lib-sort" data-field="last_seen" data-label="最近发现" onclick="setLibSort('last_seen')">最近发现</button>
+        <button class="btn btn-sm btn-ghost lib-sort" data-field="scan_count" data-label="扫描次数" onclick="setLibSort('scan_count')">扫描次数</button>
+        <button class="btn btn-sm btn-ghost lib-sort" data-field="best_rssi" data-label="信号强度" onclick="setLibSort('best_rssi')">信号强度</button>
+        <button class="btn btn-sm btn-ghost lib-sort" data-field="auth_mode" data-label="加密方式" onclick="setLibSort('auth_mode')">加密方式</button>
+        <button class="btn btn-sm btn-ghost lib-sort" data-field="client_count" data-label="在线用户数" onclick="setLibSort('client_count')">在线用户数</button>
+      </div>
       <div id="lib-list"></div>
     </div>
   </div>
@@ -2709,7 +2740,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.4.2</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.5.0</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -2724,13 +2755,15 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 
 </div>
 
-<div class="footer">AirWave v0.4.2 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.5.0 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
 let scanPoller = null;
 let sortField = 'power';
 let sortDir = 'desc';
+let openDetailBssid = null;
+let lastSortedBssids = [];
 let attackPoller = null;
 
 function switchTab(name) {
@@ -2756,7 +2789,15 @@ async function toggleScan() {
 }
 
 async function continueScan() {
-  if (isScanning) await stopScan();
+  if (isScanning) {
+    await stopScan();
+    // 等上一轮真正退出，避免两个 airodump 抢同一块网卡
+    for (let i = 0; i < 20; i++) {
+      await new Promise(r => setTimeout(r, 300));
+      const d = await (await fetch('/api/scan/status', {cache: 'no-store'})).json();
+      if (d.status !== 'scanning') break;
+    }
+  }
   await startScan(true);
 }
 
@@ -2770,8 +2811,8 @@ async function startScan(continuous) {
   cont.disabled = true;
   document.getElementById('scan-info').textContent = continuous ? '持续扫描中（不停），点「停止扫描」结束并入库' : '扫描一次，完成后自动写入资源库';
   document.getElementById('scan-status').className = 'status-box status-running';
-  document.getElementById('scan-status').innerHTML = '<span class="spinner"></span> 正在扫描周围 WiFi...';
-  document.getElementById('ap-list').innerHTML = '';
+  document.getElementById('scan-status').innerHTML = '<span class="spinner"></span> ' + (continuous ? '正在继续扫描（保留已有结果）...' : '正在扫描周围 WiFi...');
+  if (!continuous) document.getElementById('ap-list').innerHTML = '';
   const dur = parseInt(document.getElementById('cfg-scan')?.value) || 45;
   await fetch('/api/scan/start', {
     method: 'POST',
@@ -2890,18 +2931,75 @@ async function pollScan() {
   }
 }
 
+function fmtDur(sec) {
+  sec = parseInt(sec) || 0;
+  if (sec < 60) return sec + ' 秒';
+  return Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒';
+}
+
 function esc(s) {
   return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
 // ---- WiFi 资源库 ----
+let libItems = [];
+let libSortField = 'last_seen';
+let libSortDir = 'desc';
+
+function authRank(a) {
+  const s = (a || '').toUpperCase();
+  if (s.includes('WPA3')) return 5;
+  if (s.includes('WPA2')) return 4;
+  if (s.includes('WPA')) return 3;
+  if (s.includes('WEP')) return 2;
+  if (s.includes('OPEN') || s === '[OPEN]') return 1;
+  return 0;
+}
+
+function libSortValue(it, f) {
+  if (f === 'best_rssi') {
+    const v = Number(it.best_rssi);
+    return Number.isFinite(v) ? v : -999;
+  }
+  if (f === 'scan_count' || f === 'client_count') return Number(it[f]) || 0;
+  if (f === 'auth_mode') return String(authRank(it.auth_mode)).padStart(2, '0') + ':' + (it.auth_mode || '');
+  return String(it[f] || '');
+}
+
 async function loadLibrary() {
   const q = document.getElementById('lib-q').value.trim();
-  const r = await fetch('/api/library?q=' + encodeURIComponent(q));
+  const r = await fetch('/api/library?q=' + encodeURIComponent(q), {cache: 'no-store'});
   const d = await r.json();
-  const items = d.items || [];
+  libItems = d.items || [];
   document.getElementById('lib-updated').textContent = '永久保存 · 更新于 ' + (d.updated_at || '—');
-  document.getElementById('lib-status').textContent = (q ? ('匹配 ' + items.length + ' 个 BSSID') : ('共 ' + items.length + ' 个 BSSID'));
+  document.getElementById('lib-status').textContent = (q ? ('匹配 ' + libItems.length + ' 个 BSSID') : ('共 ' + libItems.length + ' 个 BSSID'));
+  renderLibrary();
+}
+
+function setLibSort(field) {
+  if (libSortField === field) {
+    libSortDir = libSortDir === 'desc' ? 'asc' : 'desc';
+  } else {
+    libSortField = field;
+    libSortDir = 'desc';
+  }
+  renderLibrary();
+}
+
+function renderLibrary() {
+  const q = document.getElementById('lib-q').value.trim();
+  const items = [...libItems].sort((a, b) => {
+    const va = libSortValue(a, libSortField);
+    const vb = libSortValue(b, libSortField);
+    if (va === vb) return 0;
+    const cmp = va > vb ? 1 : -1;
+    return libSortDir === 'asc' ? cmp : -cmp;
+  });
+  document.querySelectorAll('.lib-sort').forEach(btn => {
+    const active = btn.dataset.field === libSortField;
+    btn.className = 'btn btn-sm ' + (active ? 'btn-primary' : 'btn-ghost') + ' lib-sort';
+    btn.textContent = btn.dataset.label + (active ? (libSortDir === 'desc' ? ' ↓' : ' ↑') : '');
+  });
   const box = document.getElementById('lib-list');
   if (!items.length) {
     box.innerHTML = '<div class="empty-state"><div class="icon">🗂️</div><div>库里还没有这个 BSSID 的记录，先扫描一次</div></div>';
@@ -2918,7 +3016,8 @@ async function loadLibrary() {
       + '<span class="badge badge-blue">CH ' + esc(it.channel || '?') + '</span>'
       + '<span class="badge">' + (it.frequency || 0) + ' MHz</span>'
       + '<span class="badge">' + esc(it.auth_mode || '—') + '</span>'
-      + '<span class="badge" style="background:rgba(34,197,94,0.15);color:#4ade80;">扫描 ' + (it.scan_count || 0) + ' 次 / ' + Math.round((it.total_scan_seconds || 0) / 60) + ' 分钟</span>'
+      + '<span class="badge" style="background:rgba(34,197,94,0.15);color:#4ade80;">扫描 ' + (it.scan_count || 0) + ' 次 / ' + fmtDur(it.total_scan_seconds) + '</span>'
+      + '<span class="badge" style="background:rgba(59,130,246,0.15);color:#93c5fd;">用户 ' + clients.length + '</span>'
       + '</div>'
       + '<div style="margin-top:8px;font-size:11px;color:var(--text3);">'
       + (it.vendor ? esc(it.vendor) + ' · ' : '')
@@ -2926,7 +3025,7 @@ async function loadLibrary() {
       + (it.last_rssi === null || it.last_rssi === undefined ? '—' : it.last_rssi) + ' dBm'
       + ' · Beacons ' + (it.beacons || 0) + ' / IV ' + (it.ivs || 0)
       + (it.lan_ip ? ' · LAN ' + esc(it.lan_ip) : '') + '</div>'
-      + '<div style="margin-top:6px;font-size:11px;color:var(--text3);">首次 ' + esc(it.first_seen) + ' · 最近 ' + esc(it.last_seen) + '</div>'
+      + '<div style="margin-top:6px;font-size:11px;color:var(--text3);">首次 ' + esc(it.first_seen || '—') + ' · 最近 ' + esc(it.last_seen || '—') + '</div>'
       + '<div style="margin-top:10px;font-size:12px;color:var(--text2);">见过的客户端 ' + clients.length + ' 个'
       + (clients.length ? '：' + clients.slice(0, 12).map(c => esc(c.mac)).join('、') : '') + '</div>'
       + '<div style="margin-top:8px;font-size:11px;color:var(--text3);">最近扫描：'
@@ -3062,14 +3161,27 @@ function renderAPs(aps) {
     html += '</td></tr>';
   });
   html += '</tbody></table>';
+  const prevScroll = window.scrollY;
   document.getElementById('ap-list').innerHTML = html;
+  lastSortedBssids = sorted.map(a => a.bssid);
+  // 轮询刷新会重建表格，这里恢复之前展开的客户端详情，避免点开就跳走
+  if (openDetailBssid) {
+    const i = lastSortedBssids.indexOf(openDetailBssid);
+    const el = i >= 0 ? document.getElementById('ap-detail-' + i) : null;
+    if (el) el.style.display = '';
+    else openDetailBssid = null;
+  }
+  window.scrollTo(0, prevScroll);
 }
 
 function toggleAPDetail(idx) {
   const el = document.getElementById('ap-detail-' + idx);
-  if (el) {
-    el.style.display = el.style.display === 'none' ? '' : 'none';
-  }
+  if (!el) return;
+  const bssid = lastSortedBssids[idx] || '';
+  const opening = el.style.display === 'none';
+  el.style.display = opening ? '' : 'none';
+  if (opening) openDetailBssid = bssid;
+  else if (openDetailBssid === bssid) openDetailBssid = null;
 }
 
 function escapeHtml(s) {
@@ -3508,7 +3620,7 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.4.2 已启动")
+    print("  AirWave v0.5.0 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")
