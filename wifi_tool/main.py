@@ -1620,6 +1620,15 @@ def run_attack_from_asset(filename: str, params: Optional[dict] = None):
 app = FastAPI(title="WiFi Tool")
 
 
+@app.middleware("http")
+async def _no_store_api(request, call_next):
+    """API 一律不缓存，避免浏览器回放上一轮的旧状态（例如空结果或 done）。"""
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "no-store, max-age=0"
+    return response
+
+
 class ScanStartModel(BaseModel):
     duration: Optional[int] = None
     continuous: Optional[bool] = None
@@ -2044,7 +2053,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.5.2</title>
+<title>AirWave v0.5.3</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -2397,7 +2406,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.5.2</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.5.3</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -2760,7 +2769,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.5.2</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.5.3</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -2775,11 +2784,12 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 
 </div>
 
-<div class="footer">AirWave v0.5.2 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.5.3 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
 let scanPoller = null;
+let scanStartedAtFloor = 0;
 let sortField = 'power';
 let sortDir = 'desc';
 let openDetailBssid = null;
@@ -2834,6 +2844,10 @@ async function startScan(continuous) {
   document.getElementById('scan-status').innerHTML = '<span class="spinner"></span> ' + (continuous ? '正在继续扫描（保留已有结果）...' : '正在扫描周围 WiFi...');
   if (!continuous) document.getElementById('ap-list').innerHTML = '';
   const dur = parseInt(document.getElementById('cfg-scan')?.value) || 45;
+  try {
+    const prev = await (await fetch('/api/scan/status', {cache: 'no-store'})).json();
+    scanStartedAtFloor = prev.started_at || 0;
+  } catch (e) { scanStartedAtFloor = 0; }
   await fetch('/api/scan/start', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
@@ -2911,8 +2925,10 @@ async function deleteScan(filename) {
 }
 
 async function pollScan() {
-  const r = await fetch('/api/scan/status');
+  const r = await fetch('/api/scan/status', {cache: 'no-store'});
   const data = await r.json();
+  // 记录上一轮的 started_at 作为水位，丢弃更早的迟到/缓存响应
+  if (scanStartedAtFloor && (data.started_at || 0) <= scanStartedAtFloor) return;
   if (data.status === 'scanning') {
     const elapsed = Math.floor((Date.now()/1000) - (data.started_at || Date.now()/1000));
     const apCount = data.aps ? data.aps.length : 0;
@@ -3729,7 +3745,7 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.5.2 已启动")
+    print("  AirWave v0.5.3 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")
