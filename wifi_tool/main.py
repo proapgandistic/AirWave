@@ -158,10 +158,21 @@ def record_scan_to_library(aps: list, started_at: float, duration: int):
                     continue
                 cl_macs.append(mac)
                 crec = rec["clients"].get(mac) or {"mac": mac, "vendor": c.get("vendor", ""),
-                                                  "first_seen": now_str, "last_seen": now_str, "seen": 0}
+                                                  "first_seen": now_str, "last_seen": now_str, "seen": 0,
+                                                  "best_rssi": None, "last_rssi": None,
+                                                  "packets": 0, "is_random": False}
                 crec["vendor"] = c.get("vendor") or crec.get("vendor", "")
                 crec["last_seen"] = now_str
                 crec["seen"] = int(crec.get("seen", 0)) + 1
+                try:
+                    crssi = int(c.get("power", -99))
+                except Exception:
+                    crssi = -99
+                if crssi > -99:
+                    crec["last_rssi"] = crssi
+                    crec["best_rssi"] = max(int(crec.get("best_rssi") or -999), crssi)
+                    crec["packets"] = max(int(crec.get("packets", 0) or 0), int(c.get("packets", 0) or 0))
+                crec["is_random"] = bool(c.get("is_random", crec.get("is_random", False)))
                 rec["clients"][mac] = crec
             rec["scans"].append({"at": started_str, "duration": max(1, int(duration)),
                                  "rssi": rssi, "channel": rec["channel"], "frequency": rec["frequency"],
@@ -1793,8 +1804,12 @@ async def library_search(q: str = ""):
     ql = (q or "").strip().lower()
     items = []
     for rec in lib["aps"].values():
-        if ql and ql not in (str(rec.get("bssid", "")).lower() + " " + str(rec.get("essid", "")).lower()):
-            continue
+        # 支持按 BSSID / SSID / 客户端 MAC 查询
+        hay = str(rec.get("bssid", "")) + " " + str(rec.get("essid", ""))
+        if ql and ql not in hay.lower():
+            client_hit = any(ql in str(mac).lower() for mac in (rec.get("clients") or {}))
+            if not client_hit:
+                continue
         # 兼容旧库：返回时补齐新字段
         for f, default in (("frequency", 0), ("auth_mode", ""), ("vendor", ""), ("type", "WIFI"),
                            ("best_rssi", None), ("last_rssi", None), ("beacons", 0), ("ivs", 0), ("lan_ip", "")):
@@ -2029,7 +2044,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.5.0</title>
+<title>AirWave v0.5.2</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -2382,7 +2397,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.5.0</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.5.2</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -2598,6 +2613,11 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
         <input type="file" id="lib-file" accept=".json,application/json" style="display:none" onchange="importLibrary(this)">
       </div>
       <div id="lib-status" style="font-size:12px;color:var(--text2);margin-bottom:10px;"></div>
+      <div id="lib-viewbar" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:10px;">
+        <span style="font-size:11px;color:var(--text3);">视图</span>
+        <button id="lib-view-cards" class="btn btn-sm btn-primary" onclick="setLibView('cards')">热点视图</button>
+        <button id="lib-view-topo" class="btn btn-sm btn-ghost" onclick="setLibView('topology')">设备拓扑</button>
+      </div>
       <div id="lib-sortbar" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
         <span style="font-size:11px;color:var(--text3);">排序</span>
         <button class="btn btn-sm btn-ghost lib-sort" data-field="first_seen" data-label="首次发现" onclick="setLibSort('first_seen')">首次发现</button>
@@ -2740,7 +2760,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.5.0</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.5.2</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -2755,7 +2775,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 
 </div>
 
-<div class="footer">AirWave v0.5.0 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.5.2 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -2945,6 +2965,7 @@ function esc(s) {
 let libItems = [];
 let libSortField = 'last_seen';
 let libSortDir = 'desc';
+let libView = 'cards';
 
 function authRank(a) {
   const s = (a || '').toUpperCase();
@@ -2986,7 +3007,22 @@ function setLibSort(field) {
   renderLibrary();
 }
 
+function setLibView(view) {
+  libView = view;
+  renderLibrary();
+}
+
 function renderLibrary() {
+  const cardsBtn = document.getElementById('lib-view-cards');
+  const topoBtn = document.getElementById('lib-view-topo');
+  cardsBtn.className = 'btn btn-sm ' + (libView === 'cards' ? 'btn-primary' : 'btn-ghost');
+  topoBtn.className = 'btn btn-sm ' + (libView === 'topology' ? 'btn-primary' : 'btn-ghost');
+  if (libView === 'topology') {
+    document.getElementById('lib-sortbar').style.display = 'none';
+    renderTopology();
+    return;
+  }
+  document.getElementById('lib-sortbar').style.display = 'flex';
   const q = document.getElementById('lib-q').value.trim();
   const items = [...libItems].sort((a, b) => {
     const va = libSortValue(a, libSortField);
@@ -3031,6 +3067,79 @@ function renderLibrary() {
       + '<div style="margin-top:8px;font-size:11px;color:var(--text3);">最近扫描：'
       + scans.slice(-4).map(s => esc(s.at) + ' (' + s.duration + 's, ' + s.client_count + ' 客户端, '
           + (s.rssi === null || s.rssi === undefined ? '—' : s.rssi) + ' dBm)').join(' · ') + '</div>'
+      + '</div>';
+  });
+  box.innerHTML = html;
+}
+
+function buildDevices(items) {
+  const map = new Map();
+  items.forEach(ap => {
+    const cl = ap.clients || {};
+    Object.keys(cl).forEach(mac => {
+      const c = cl[mac];
+      let d = map.get(mac);
+      if (!d) {
+        d = {mac: mac, vendor: c.vendor || '', aps: [], first_seen: c.first_seen || '', last_seen: c.last_seen || '', seen: 0};
+        map.set(mac, d);
+      }
+      d.vendor = d.vendor || c.vendor || '';
+      d.aps.push({bssid: ap.bssid, essid: ap.essid, channel: ap.channel, auth_mode: ap.auth_mode, last_seen: ap.last_seen, rssi: c.last_rssi});
+      if (c.last_rssi !== null && c.last_rssi !== undefined && (d.best_rssi === undefined || c.last_rssi > d.best_rssi)) d.best_rssi = c.last_rssi;
+      if (c.first_seen && (!d.first_seen || c.first_seen < d.first_seen)) d.first_seen = c.first_seen;
+      if (c.last_seen && c.last_seen > d.last_seen) d.last_seen = c.last_seen;
+      d.seen += Number(c.seen) || 0;
+    });
+  });
+  return Array.from(map.values());
+}
+
+function deviceTopologySvg(d) {
+  const shown = d.aps.slice(0, 8);
+  const rowH = 46;
+  const h = Math.max(90, shown.length * rowH + 20);
+  const cy = Math.round(h / 2);
+  let s = '<svg viewBox="0 0 680 ' + h + '" style="width:100%;max-width:700px;height:auto;display:block;margin-top:8px;">';
+  shown.forEach((ap, i) => {
+    const ay = 24 + i * rowH;
+    const color = Number(ap.channel) <= 14 ? '#60a5fa' : '#c084fc';
+    s += '<line x1="172" y1="' + cy + '" x2="352" y2="' + ay + '" stroke="' + color + '" stroke-opacity="0.5" stroke-width="1.5"/>';
+    s += '<circle cx="352" cy="' + ay + '" r="4" fill="' + color + '"/>';
+    const name = (ap.essid || '(隐藏 SSID)').slice(0, 18);
+    s += '<text x="364" y="' + (ay + 1) + '" font-size="11" fill="#cbd5e1">' + esc(name) + '</text>';
+    s += '<text x="364" y="' + (ay + 15) + '" font-size="10" fill="#94a3b8" font-family="monospace">CH' + esc(ap.channel) + ' · ' + esc(ap.bssid) + '</text>';
+  });
+  s += '<rect x="8" y="' + (cy - 19) + '" width="164" height="38" rx="9" fill="#0f172a" stroke="#3b82f6"/>';
+  s += '<text x="16" y="' + (cy - 4) + '" font-size="11" fill="#93c5fd" font-family="monospace">' + esc(d.mac) + '</text>';
+  s += '<text x="16" y="' + (cy + 11) + '" font-size="10" fill="#94a3b8">' + esc((d.vendor || '未知厂商').slice(0, 22)) + '</text>';
+  s += '</svg>';
+  return s;
+}
+
+function renderTopology() {
+  const devices = buildDevices(libItems);
+  const multi = devices.filter(d => d.aps.length > 1).length;
+  document.getElementById('lib-status').textContent = '设备 ' + devices.length + ' 台 · 跨 2 个及以上热点 ' + multi + ' 台';
+  const box = document.getElementById('lib-list');
+  if (!devices.length) {
+    box.innerHTML = '<div class="empty-state"><div class="icon">🧭</div><div>还没有客户端记录，先扫描并等待设备发帧</div></div>';
+    return;
+  }
+  devices.sort((a, b) => (b.aps.length - a.aps.length) || (b.last_seen > a.last_seen ? 1 : -1));
+  let html = '';
+  devices.forEach(d => {
+    const n = d.aps.length;
+    html += '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:10px;">'
+      + '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">'
+      + '<span style="font-family:monospace;font-size:13px;color:var(--accent);">' + esc(d.mac) + '</span>'
+      + '<span class="badge ' + (n > 1 ? 'badge-green' : 'badge-blue') + '">跨 ' + n + ' 个热点</span>'
+      + (d.best_rssi !== undefined ? '<span class="badge" style="background:var(--bg3);color:var(--text2);">最强 ' + d.best_rssi + ' dBm</span>' : '')
+      + (d.vendor ? '<span style="font-size:11px;color:var(--text2);">' + esc(d.vendor) + '</span>' : '')
+      + '</div>'
+      + '<div style="margin-top:6px;font-size:11px;color:var(--text3);">首次 ' + esc(d.first_seen || '—')
+      + ' · 最近 ' + esc(d.last_seen || '—') + ' · 记录 ' + d.seen + ' 次</div>'
+      + deviceTopologySvg(d)
+      + (n > 8 ? '<div style="margin-top:4px;font-size:11px;color:var(--text3);">另有 ' + (n - 8) + ' 个热点未显示</div>' : '')
       + '</div>';
   });
   box.innerHTML = html;
@@ -3620,7 +3729,7 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.5.0 已启动")
+    print("  AirWave v0.5.2 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")
