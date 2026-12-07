@@ -44,7 +44,7 @@ DEFAULT_CONFIG = {
     "hashcat_device": 2,
     "hashcat_force": True,
     "wordlist_dir": "",
-    "scan_duration": 20,
+    "scan_duration": 45,
     "scan_refresh": 2,
     "scan_continuous": False,
     "deauth_rounds": 3,
@@ -373,12 +373,12 @@ def parse_airodump_csv(csv_file: str):
                     "privacy": privacy, "cipher": cipher, "power": pwr,
                     "clients": [],
                 })
-        elif section == "station" and len(parts) >= 8 and parts[0] and parts[0] != "Station MAC":
+        elif section == "station" and len(parts) >= 6 and parts[0] and parts[0] != "Station MAC":
             sta_mac = parts[0]
-            # Station 段字段: MAC, First, Last, Channel, Speed, Power, #Packets, BSSID, ...
-            sta_power = parts[5] if len(parts) > 5 else ""
-            sta_packets = parts[6] if len(parts) > 6 else "0"
-            sta_bssid = parts[7] if len(parts) > 7 else ""
+            # 本机 airodump 的 Station 段: MAC, First, Last, Power, #Packets, BSSID, Probed...
+            sta_power = parts[3] if len(parts) > 3 else ""
+            sta_packets = parts[4] if len(parts) > 4 else "0"
+            sta_bssid = parts[5] if len(parts) > 5 else ""
             try:
                 sta_pwr = int(sta_power)
             except Exception:
@@ -555,63 +555,71 @@ def run_scan(duration: int = 20, continuous: bool = False):
                               "started_at": start_time, "duration": 0}
             return
 
-        proc = subprocess.Popen(
-            ["sudo", "airodump-ng", mon, "--band", "ab", "--output-format", "csv,pcap", "-w", tmp_prefix],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        # 实时刷新：每隔 refresh_interval 秒读取一次 CSV
+        # 分两遍扫：先 2.4G 再 5G。单遍 ab 全频跳频道时每个信道只停留零点几秒，
+        # 空闲客户端几乎抓不到（实测 45 秒只看到 1 个，2.4G 单遍能看到 4~7 个）。
+        bands = [("bg", max(10, int(duration * 0.55)), "/tmp/wifiscan_bg"),
+                 ("a", max(10, duration - max(10, int(duration * 0.55))), "/tmp/wifiscan_a")]
         refresh_interval = max(1, int(config.get("scan_refresh", 2)))
-        elapsed = 0
+        aps_acc: Dict[str, Any] = {}
+        st_acc: Dict[str, Any] = {}
         wps_probed = False
-        while True:
-            if scan_stop_flag:
-                break
-            if not continuous and elapsed >= duration:
-                break
-            time.sleep(refresh_interval)
-            elapsed += refresh_interval
-            csv_file = f"{tmp_prefix}-01.csv"
-            # 先复制再解析，避免读到 airodump-ng 正在写入的不完整 CSV
-            subprocess.run(["sudo", "cp", csv_file, csv_file + ".rt"], capture_output=True)
-            aps_rt, stations_rt = parse_airodump_csv(csv_file + ".rt")
-            # WPS 只解析一次：pcap 会一直变大，反复跑 wash 会越来越慢
-            if not wps_probed and elapsed >= 10:
-                wps_probed = True
-                threading.Thread(target=_probe_wps_async,
-                                 args=(f"{tmp_prefix}-01.cap",), daemon=True).start()
-            for ap in aps_rt:
-                ap["clients"] = [s for s in stations_rt if s["bssid"].lower() == ap["bssid"].lower()]
+
+        def _merge(aps_new, st_new):
+            for a in aps_new:
+                k = a["bssid"].lower()
+                old = aps_acc.get(k)
+                if old is None or a["power"] > old["power"]:
+                    aps_acc[k] = a
+            for s in st_new:
+                st_acc[s["mac"].lower()] = s
+
+        def _publish(elapsed):
+            aps_list = list(aps_acc.values())
+            for ap in aps_list:
+                ap["clients"] = [s for s in st_acc.values() if s["bssid"].lower() == ap["bssid"].lower()]
                 ap["client_count"] = len(ap["clients"])
                 wps = _wps_cache.get(ap["bssid"].lower())
                 ap["wps"] = None if not wps else wps.get("wps")
                 ap["wps_version"] = "" if not wps else wps.get("wps_version", "")
                 ap["wps_locked"] = None if not wps else wps.get("wps_locked")
                 ap["wps_device"] = "" if not wps else wps.get("wps_device", "")
-            aps_rt.sort(key=lambda x: (x["client_count"] > 0, x["power"]), reverse=True)
+            aps_list.sort(key=lambda x: (x["client_count"] > 0, x["power"]), reverse=True)
             with state_lock:
-                scan_state["aps"] = aps_rt
-                scan_state["elapsed"] = elapsed
+                scan_state["aps"] = aps_list
+                scan_state["elapsed"] = int(elapsed)
 
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            proc.kill()
-        time.sleep(2)
+        for band, secs, prefix in bands:
+            if scan_stop_flag:
+                break
+            subprocess.run(["sudo", "bash", "-c", f"rm -f {prefix}-*"], capture_output=True)
+            proc = subprocess.Popen(
+                ["sudo", "airodump-ng", mon, "--band", band, "--output-format", "csv,pcap", "-w", prefix],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            t0 = time.time()
+            while time.time() - t0 < secs:
+                if scan_stop_flag:
+                    break
+                time.sleep(refresh_interval)
+                csv_file = f"{prefix}-01.csv"
+                subprocess.run(["sudo", "cp", csv_file, csv_file + ".rt"], capture_output=True)
+                aps_rt, stations_rt = parse_airodump_csv(csv_file + ".rt")
+                _merge(aps_rt, stations_rt)
+                if not wps_probed and time.time() - t0 >= min(8, secs):
+                    wps_probed = True
+                    threading.Thread(target=_probe_wps_async, args=(f"{prefix}-01.cap",), daemon=True).start()
+                _publish(time.time() - start_time)
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+            time.sleep(1)
+            _merge(*parse_airodump_csv(f"{prefix}-01.csv"))
 
-        # 最终解析
-        csv_file = f"{tmp_prefix}-01.csv"
-        aps, stations = parse_airodump_csv(csv_file)
-
-        # 把客户端关联到对应 AP
-        for ap in aps:
-            ap["clients"] = [s for s in stations if s["bssid"].lower() == ap["bssid"].lower()]
-            ap["client_count"] = len(ap["clients"])
-            wps = _wps_cache.get(ap["bssid"].lower())
-            ap["wps"] = None if not wps else wps.get("wps")
-            ap["wps_version"] = "" if not wps else wps.get("wps_version", "")
-            ap["wps_locked"] = None if not wps else wps.get("wps_locked")
-            ap["wps_device"] = "" if not wps else wps.get("wps_device", "")
+        _publish(time.time() - start_time)
+        aps = list(aps_acc.values())
+        stations = list(st_acc.values())
 
         aps.sort(key=lambda x: (x["client_count"] > 0, x["power"]), reverse=True)
 
@@ -1386,7 +1394,7 @@ class ConfigModel(BaseModel):
     hashcat_device: int = 2
     hashcat_force: bool = True
     wordlist_dir: str = ""
-    scan_duration: int = 20
+    scan_duration: int = 45
     scan_refresh: int = 2
     scan_continuous: bool = True
     deauth_rounds: int = 3
@@ -1530,7 +1538,7 @@ async def start_scan(req: Optional[ScanStartModel] = None):
     if req is not None and req.duration:
         dur = 0 if continuous else int(req.duration)
     else:
-        dur = 0 if continuous else int(config.get("scan_duration", 20))
+        dur = 0 if continuous else int(config.get("scan_duration", 45))
     t = threading.Thread(target=run_scan, args=(dur, continuous), daemon=True)
     t.start()
     return {"ok": True}
@@ -1731,7 +1739,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.3.1</title>
+<title>AirWave v0.3.2</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -2084,7 +2092,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.3.1</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.3.2</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -2412,7 +2420,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.3.1</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.3.2</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -2427,7 +2435,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 
 </div>
 
-<div class="footer">AirWave v0.3.1 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.3.2 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -3030,7 +3038,7 @@ async function saveConfig() {
     windows_user: document.getElementById('cfg-user').value,
     windows_password: document.getElementById('cfg-password').value,
     hashcat_path: document.getElementById('cfg-hashcat').value,
-    scan_duration: parseInt(document.getElementById('cfg-scan').value) || 20,
+    scan_duration: parseInt(document.getElementById('cfg-scan').value) || 45,
     scan_refresh: parseInt(document.getElementById('cfg-refresh').value) || 2,
     scan_continuous: document.getElementById('cfg-continuous').checked,
     deauth_rounds: parseInt(document.getElementById('cfg-rounds').value) || 3,
@@ -3060,7 +3068,7 @@ async function testWorker() {
     windows_user: document.getElementById('cfg-user').value,
     windows_password: document.getElementById('cfg-password').value,
     hashcat_path: document.getElementById('cfg-hashcat').value,
-    scan_duration: parseInt(document.getElementById('cfg-scan').value) || 20,
+    scan_duration: parseInt(document.getElementById('cfg-scan').value) || 45,
     scan_refresh: parseInt(document.getElementById('cfg-refresh').value) || 2,
     deauth_rounds: parseInt(document.getElementById('cfg-rounds').value) || 3,
     deauth_frames: parseInt(document.getElementById('cfg-frames').value) || 10,
@@ -3131,7 +3139,7 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.3.1 已启动")
+    print("  AirWave v0.3.2 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")
