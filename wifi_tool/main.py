@@ -171,6 +171,12 @@ def _device_default(mac: str, now_str: str) -> dict:
         "last_rssi": None,
         "packets": 0,
         "is_random": False,
+        "device_type": "unknown",
+        "device_type_label": "未知",
+        "device_type_confidence": 0.0,
+        "device_type_evidence": [],
+        "device_type_source": "local_rule",
+        "device_type_updated_at": "",
         "sta_first_seen": "",
         "sta_last_seen": "",
         "association": "none",
@@ -188,6 +194,89 @@ def _device_default(mac: str, now_str: str) -> dict:
         "last_state": "none",
         "updated_at": now_str,
     }
+
+
+def _classify_device(d: dict) -> dict:
+    """本地被动分类：厂商、Probe SSID、随机 MAC、流量行为，不依赖连入设备。
+
+    只输出“推断”，不声称具体型号；没有证据时返回 unknown。
+    """
+    vendor = str(d.get("vendor") or "").lower()
+    raw_probes = d.get("probed_essids") or []
+    if isinstance(raw_probes, str):
+        raw_probes = [raw_probes]
+    probes = [str(x).lower() for x in raw_probes]
+    probe_text = " ".join(probes)
+    is_random = bool(d.get("is_random"))
+    try:
+        packets = int(d.get("packets") or 0)
+    except Exception:
+        packets = 0
+    evidence = []
+
+    def result(kind, label, confidence, reason):
+        if reason:
+            evidence.append(reason)
+        return {
+            "device_type": kind,
+            "device_type_label": label,
+            "device_type_confidence": round(float(confidence), 2),
+            "device_type_evidence": evidence[:4],
+            "device_type_source": "local_rule",
+        }
+
+    # 1) Probe SSID 里的强特征：智能家居、摄像头、打印机、电视
+    iot_tokens = ("yeelink", "yeelight", "miiot", "miio", "miot", "ciot", "tuya", "smartlife",
+                  "ewelink", "sonoff", "tasmota", "espressif", "esp32", "esp8266",
+                  "shelly", "meross", "wemo", "hue", "lifx", "aqara", "broadlink",
+                  "orvibo", "govee", "nanoleaf", "switchbot", "roborock", "ecovacs")
+    if any(t in probe_text for t in iot_tokens) or any(t in vendor for t in ("bouffalo", "espressif", "tuya", "yeelight")):
+        if any(t in probe_text for t in ("light", "ceiling", "bulb", "lamp")):
+            return result("iot_light", "智能灯", 0.88, "Probe/厂商含灯具特征")
+        if any(t in probe_text for t in ("plug", "socket", "switch")):
+            return result("iot_plug", "智能插座/开关", 0.85, "Probe 含插座/开关特征")
+        if any(t in probe_text for t in ("vacuum", "robot", "roborock", "ecovacs")):
+            return result("iot_vacuum", "扫地机器人", 0.85, "Probe 含扫地机器人特征")
+        if any(t in probe_text for t in ("camera", "ipc", "cctv", "nvr", "dahua", "hikvision", "ezviz", "reolink")):
+            return result("camera", "摄像头", 0.88, "Probe/厂商含摄像头特征")
+        return result("iot", "IoT 设备", 0.75, "Probe/厂商含 IoT 特征")
+
+    if any(t in probe_text for t in ("printer", "epson", "canon", "brother", "xerox")) or \
+            any(t in vendor for t in ("brother", "epson", "xerox")):
+        return result("printer", "打印机", 0.75, "Probe/厂商含打印机特征")
+
+    if any(t in probe_text for t in ("camera", "ipc", "cctv", "nvr", "dahua", "hikvision", "ezviz", "reolink")) or \
+            any(t in vendor for t in ("hikvision", "dahua", "ezviz", "reolink")):
+        return result("camera", "摄像头", 0.85, "Probe/厂商含摄像头特征")
+
+    if any(t in probe_text for t in ("tv", "roku", "appletv", "chromecast", "firetv", "smartcast")):
+        return result("tv", "电视/投屏设备", 0.75, "Probe 含电视/投屏特征")
+
+    # 2) 厂商只能给到“设备族”，不能精确到型号
+    if "apple" in vendor:
+        return result("apple", "Apple 设备（类型待定）", 0.60, "厂商为 Apple")
+    if any(t in vendor for t in ("samsung", "xiaomi", "huawei", "oppo", "vivo", "oneplus", "realme", "motorola")):
+        return result("phone", "手机/平板（推断）", 0.55, "厂商为移动终端厂商")
+    if any(t in vendor for t in ("intel", "dell", "lenovo", "asus", "acer", "msi", "razer", "micro-star")):
+        return result("computer", "电脑（推断）", 0.55, "厂商为 PC/笔电厂商")
+
+    # 3) 行为兜底，置信度刻意压低，避免把猜测当事实
+    if is_random:
+        return result("phone", "手机（随机 MAC 推断）", 0.50, "使用随机 MAC，常见于手机")
+    if packets >= 500 and len(probes) >= 2:
+        return result("computer", "电脑/手机（高流量推断）", 0.42, "包量较高且探测多个 SSID")
+
+    return result("unknown", "未知", 0.0, "")
+
+
+def _apply_device_type(d: dict, now_str: str = ""):
+    """写入设备类型推断；人工标记优先，不被规则覆盖。"""
+    if not isinstance(d, dict):
+        return
+    if str(d.get("device_type_source") or "") == "manual":
+        return
+    d.update(_classify_device(d))
+    d["device_type_updated_at"] = now_str or d.get("updated_at") or ""
 
 
 def _upsert_device(devices: dict, station: dict, ap_essid: str, started_str: str, now_str: str):
@@ -266,6 +355,7 @@ def _upsert_device(devices: dict, station: dict, ap_essid: str, started_str: str
             events = []
         events.append({"at": started_str, "state": state, "bssid": bssid, "ssids": ssids})
         d["probe_events"] = events[-200:]
+    _apply_device_type(d, now_str)
     d["updated_at"] = now_str
 
 
@@ -1141,6 +1231,8 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None, seed_u
                 st_acc[s["mac"].lower()] = s
 
         def _publish(elapsed):
+            for s in st_acc.values():
+                _apply_device_type(s)
             aps_list = list(aps_acc.values())
             for ap in aps_list:
                 ap["clients"] = [
@@ -2238,6 +2330,9 @@ def _library_devices_with_fallback(lib: dict) -> dict:
             ]
             d["probe_events"] = []
             devices[key] = d
+    for d in devices.values():
+        if isinstance(d, dict):
+            _apply_device_type(d, d.get("updated_at") or "")
     return devices
 
 
@@ -2512,7 +2607,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.6.3</title>
+<title>AirWave v0.6.4</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -2961,7 +3056,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.6.3</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.6.4</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -3364,7 +3459,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.6.3</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.6.4</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -3392,7 +3487,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
   </div>
 </div>
 
-<div class="footer">AirWave v0.6.3 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.6.4 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -3639,6 +3734,7 @@ function clientDetailTable(clients) {
     const rand = c.is_random ? ' <span class="badge" style="background:rgba(250,204,21,0.15);color:#facc15;font-size:9px;padding:0 4px;">随机MAC</span>' : '';
     rows += '<tr>'
       + '<td style="font-family:monospace;font-size:11px;white-space:nowrap;"><button class="link-btn" onclick="openDeviceDetail(\'' + esc(c.mac) + '\')">' + esc(c.mac) + '</button>' + rand + '</td>'
+      + '<td>' + deviceTypeBadge(c) + '</td>'
       + '<td style="font-size:11px;color:var(--text2);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(c.vendor || '') + '">' + esc(c.vendor || '未知') + '</td>'
       + '<td style="font-size:11px;white-space:nowrap;"><span style="color:' + rssiColor(best) + '">' + (best === null || best === undefined ? '—' : best) + '</span>'
       + ' / <span style="color:' + rssiColor(last) + '">' + (last === null || last === undefined ? '—' : last) + '</span> dBm</td>'
@@ -3653,8 +3749,8 @@ function clientDetailTable(clients) {
   });
   return '<div class="detail-note warn" style="margin-top:8px;">下表是<b>已关联到当前 AP</b> 的客户端；最后一列是它们主动寻找过的 SSID，<b>不是当前连接</b>。</div>'
     + '<div style="overflow-x:auto;margin-top:8px;">'
-    + '<table style="margin:0;min-width:980px;"><thead><tr>'
-    + '<th>客户端 MAC</th><th>厂商</th><th>信号 最强/最近</th><th>包数</th><th>观测</th><th>首次</th><th>最近</th><th>当前状态</th><th>Probe 历史（非当前连接）</th><th>档案</th>'
+    + '<table style="margin:0;min-width:1080px;"><thead><tr>'
+    + '<th>客户端 MAC</th><th>类型（推断）</th><th>厂商</th><th>信号 最强/最近</th><th>包数</th><th>观测</th><th>首次</th><th>最近</th><th>当前状态</th><th>Probe 历史（非当前连接）</th><th>档案</th>'
     + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 
@@ -3702,6 +3798,20 @@ function setLibDeviceFilter(filter) {
   renderLibraryDevices();
 }
 
+function deviceTypeBadge(d) {
+  const label = (d && d.device_type_label) || '未知';
+  const conf = Number((d && d.device_type_confidence) || 0);
+  const pct = Math.round(conf * 100);
+  const evidence = Array.isArray(d && d.device_type_evidence) ? d.device_type_evidence.join('；') : '';
+  let bg = 'rgba(107,114,128,0.15)';
+  let fg = '#9ca3af';
+  if (conf >= 0.75) { bg = 'rgba(34,197,94,0.15)'; fg = '#22c55e'; }
+  else if (conf >= 0.45) { bg = 'rgba(234,179,8,0.15)'; fg = '#eab308'; }
+  const title = evidence ? ('推断依据：' + evidence) : '没有足够证据，标为未知';
+  return '<span class="badge" style="background:' + bg + ';color:' + fg + ';font-size:10px;white-space:nowrap;" title="' + esc(title) + '">'
+    + esc(label) + (conf > 0 ? ' ' + pct + '%' : '') + '</span>';
+}
+
 function renderLibraryDevices() {
   const unBtn = document.getElementById('lib-dev-un');
   const allBtn = document.getElementById('lib-dev-all');
@@ -3719,8 +3829,8 @@ function renderLibraryDevices() {
     box.innerHTML = '<div class="empty-state" style="padding:24px;"><div class="icon">📡</div><div>没有符合当前筛选的设备档案，先继续扫描</div></div>';
     return;
   }
-  let html = '<div style="overflow-x:auto;"><table style="min-width:900px;"><thead><tr>'
-    + '<th>设备 MAC</th><th>当前状态</th><th>厂商</th><th>信号</th><th>包数</th><th>首次</th><th>最近</th><th>Probe 历史（非当前连接）</th><th>档案</th>'
+  let html = '<div style="overflow-x:auto;"><table style="min-width:1020px;"><thead><tr>'
+    + '<th>设备 MAC</th><th>类型（推断）</th><th>当前状态</th><th>厂商</th><th>信号</th><th>包数</th><th>首次</th><th>最近</th><th>Probe 历史（非当前连接）</th><th>档案</th>'
     + '</tr></thead><tbody>';
   list.forEach(d => {
     const assoc = (d.association || 'none') === 'associated';
@@ -3737,6 +3847,7 @@ function renderLibraryDevices() {
     const rand = d.is_random ? ' <span class="badge badge-yellow" style="font-size:9px;">随机MAC</span>' : '';
     html += '<tr>'
       + '<td style="font-family:monospace;font-size:11px;white-space:nowrap;"><button class="link-btn" onclick="openDeviceDetail(\'' + esc(d.mac) + '\')">' + esc(d.mac) + '</button>' + rand + '</td>'
+      + '<td>' + deviceTypeBadge(d) + '</td>'
       + '<td style="font-size:11px;white-space:nowrap;">' + stateBadge + '<div style="font-size:10px;color:var(--text3);margin-top:3px;">' + ap + '</div></td>'
       + '<td style="font-size:11px;color:var(--text2);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(d.vendor || '未知') + '</td>'
       + '<td><span class="badge" style="background:' + rssiBg(sig) + ';color:' + rssiTone(sig) + ';font-size:10px;">' + (sig === null || sig === undefined ? '—' : sig) + ' dBm</span></td>'
@@ -3764,7 +3875,10 @@ function openDeviceDetail(mac) {
   m.classList.add('open');
   body.innerHTML = '<div style="color:var(--text2);padding:18px;">读取设备档案...</div>';
   fetch('/api/device?mac=' + encodeURIComponent(mac), {cache: 'no-store'})
-    .then(r => r.json())
+    .then(r => {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    })
     .then(d => {
       if (!d.ok) {
         body.innerHTML = '<div class="detail-note warn">' + esc(d.error || '没有记录') + '</div>';
@@ -3823,7 +3937,10 @@ function openDeviceDetail(mac) {
         + '<div style="font-size:11px;color:var(--text2);margin-top:4px;">' + esc(dev.vendor || '未知厂商') + '</div></div>'
         + '<div style="margin-left:auto;">' + stateBadge + '</div></div>'
         + '<div class="detail-section" style="border-top:none;padding-top:0;margin-top:0;">'
-        + '<h4>当前连接状态</h4>' + current
+        + '<h4>设备类型（推断）</h4>'
+        + '<div style="margin:6px 0;">' + deviceTypeBadge(dev) + '</div>'
+        + '<div class="detail-note" style="border-left-color:#64748b;">类型由厂商、Probe SSID、随机 MAC 和流量行为推断，<b>不是确定型号</b>；没有证据时显示“未知”。</div></div>'
+        + '<div class="detail-section"><h4>当前连接状态</h4>' + current
         + '<div class="detail-kv">'
         + '<span>首次发现 <b>' + esc(dev.first_seen || '—') + '</b></span>'
         + '<span>最近发现 <b>' + esc(dev.last_seen || '—') + '</b></span>'
@@ -3842,7 +3959,12 @@ function openDeviceDetail(mac) {
         + '</div>';
     })
     .catch(e => {
-      body.innerHTML = '<div class="detail-note warn">读取失败：' + esc(String(e)) + '</div>';
+      const netErr = (e && (e.name === 'TypeError' || /Failed to fetch/i.test(String(e))));
+      const msg = netErr
+        ? '后端服务不可达：请确认树莓派上的 AirWave 进程正在 8000 端口运行。'
+        : ('读取失败：' + String(e));
+      body.innerHTML = '<div class="detail-note warn">' + esc(msg) + '</div>'
+        + '<div style="margin-top:10px;"><button class="btn btn-sm btn-primary" onclick="openDeviceDetail(\'' + esc(mac) + '\')">重试</button></div>';
     });
 }
 
@@ -4191,6 +4313,7 @@ function renderUnassociated(stations) {
     const rand = s.is_random ? ' <span class="badge badge-yellow" style="font-size:9px;">随机MAC</span>' : '';
     rows += '<tr>'
       + '<td style="font-family:monospace;font-size:11px;white-space:nowrap;"><button class="link-btn" onclick="openDeviceDetail(\'' + esc(s.mac) + '\')">' + esc(s.mac) + '</button>' + rand + '</td>'
+      + '<td>' + deviceTypeBadge(s) + '</td>'
       + '<td style="font-size:11px;color:var(--text2);">' + esc(s.vendor || '未知') + '</td>'
       + '<td><span class="badge" style="background:' + rssiBg(pwr) + ';color:' + rssiTone(pwr) + ';font-size:10px;">' + (pwr === null || pwr === undefined ? '—' : pwr) + ' dBm</span></td>'
       + '<td style="font-size:11px;font-family:monospace;">' + (s.packets || 0) + '</td>'
@@ -4200,8 +4323,8 @@ function renderUnassociated(stations) {
       + '<td><button class="btn btn-sm btn-ghost" onclick="openDeviceDetail(\'' + esc(s.mac) + '\')">档案</button></td>'
       + '</tr>';
   });
-  box.innerHTML = '<div style="overflow-x:auto;"><table style="min-width:860px;"><thead><tr>'
-    + '<th>设备 MAC</th><th>厂商</th><th>信号</th><th>包数</th><th>首次</th><th>最近</th><th>Probe 历史（非当前连接）</th><th>档案</th>'
+  box.innerHTML = '<div style="overflow-x:auto;"><table style="min-width:980px;"><thead><tr>'
+    + '<th>设备 MAC</th><th>类型（推断）</th><th>厂商</th><th>信号</th><th>包数</th><th>首次</th><th>最近</th><th>Probe 历史（非当前连接）</th><th>档案</th>'
     + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 
@@ -4729,11 +4852,12 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.6.3 已启动")
+    print("  AirWave v0.6.4 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")
     print("=" * 55)
     uvicorn.run(app, host="0.0.0.0", port=8000)
+
 
 
