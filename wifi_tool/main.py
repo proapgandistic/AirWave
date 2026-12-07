@@ -121,8 +121,32 @@ def record_scan_to_library(aps: list, started_at: float, duration: int):
                        "first_seen": started_str, "last_seen": now_str, "scan_count": 0,
                        "total_scan_seconds": 0, "scans": [], "clients": {}}
                 lib["aps"][key] = rec
+            # 兼容旧库：补齐采集字段
+            for f, default in (("frequency", 0), ("auth_mode", ""), ("privacy", ""), ("cipher", ""),
+                               ("authentication", ""), ("vendor", ""), ("type", "WIFI"),
+                               ("best_rssi", None), ("last_rssi", None), ("beacons", 0), ("ivs", 0),
+                               ("lan_ip", ""), ("key", ""), ("speed", "")):
+                rec.setdefault(f, default)
             rec["essid"] = ap.get("essid") or rec.get("essid", "")
             rec["channel"] = str(ap.get("channel") or rec.get("channel", ""))
+            rec["frequency"] = ap.get("frequency") or rec.get("frequency", 0) or channel_to_frequency(rec["channel"])
+            rec["privacy"] = ap.get("privacy") or rec.get("privacy", "")
+            rec["cipher"] = ap.get("cipher") or rec.get("cipher", "")
+            rec["authentication"] = ap.get("authentication") or rec.get("authentication", "")
+            rec["auth_mode"] = ap.get("auth_mode") or rec.get("auth_mode", "") or build_auth_mode(rec["privacy"], rec["cipher"], rec["authentication"])
+            rec["vendor"] = ap.get("vendor") or rec.get("vendor", "") or lookup_mac_vendor(bssid)
+            rec["speed"] = ap.get("speed") or rec.get("speed", "")
+            rec["lan_ip"] = ap.get("lan_ip") or rec.get("lan_ip", "")
+            rec["key"] = ap.get("key") or rec.get("key", "")
+            rec["beacons"] = max(int(rec.get("beacons", 0) or 0), int(ap.get("beacons", 0) or 0))
+            rec["ivs"] = max(int(rec.get("ivs", 0) or 0), int(ap.get("ivs", 0) or 0))
+            rssi = ap.get("rssi", ap.get("power", -99))
+            try:
+                rssi = int(rssi)
+            except Exception:
+                rssi = -99
+            rec["last_rssi"] = rssi
+            rec["best_rssi"] = max(int(rec.get("best_rssi") or -999), rssi)
             rec["first_seen"] = rec.get("first_seen") or started_str
             rec["last_seen"] = now_str
             rec["scan_count"] = int(rec.get("scan_count", 0)) + 1
@@ -140,8 +164,11 @@ def record_scan_to_library(aps: list, started_at: float, duration: int):
                 crec["seen"] = int(crec.get("seen", 0)) + 1
                 rec["clients"][mac] = crec
             rec["scans"].append({"at": started_str, "duration": max(1, int(duration)),
+                                 "rssi": rssi, "channel": rec["channel"], "frequency": rec["frequency"],
+                                 "auth_mode": rec["auth_mode"],
+                                 "lat": None, "lon": None, "alt": None, "accuracy": None,
                                  "client_count": len(cl_macs), "clients": cl_macs[:50]})
-            rec["scans"] = rec["scans"][-100:]
+            rec["scans"] = rec["scans"][-200:]
         lib["updated_at"] = now_str
         save_library(lib)
 
@@ -159,10 +186,18 @@ def merge_library(other: dict):
                 continue
             cur["essid"] = cur.get("essid") or rec.get("essid", "")
             cur["channel"] = cur.get("channel") or rec.get("channel", "")
+            for f in ("frequency", "auth_mode", "privacy", "cipher", "authentication", "vendor",
+                      "speed", "lan_ip", "key", "type"):
+                if not cur.get(f) and rec.get(f):
+                    cur[f] = rec[f]
+            cur["beacons"] = max(int(cur.get("beacons", 0) or 0), int(rec.get("beacons", 0) or 0))
+            cur["ivs"] = max(int(cur.get("ivs", 0) or 0), int(rec.get("ivs", 0) or 0))
             cur_f = cur.get("first_seen", "") or rec.get("first_seen", "")
             rec_f = rec.get("first_seen", "") or cur.get("first_seen", "")
             cur["first_seen"] = min([x for x in (cur_f, rec_f) if x] or [""])
             cur["last_seen"] = max(cur.get("last_seen", "") or "", rec.get("last_seen", "") or "")
+            cur.setdefault("scans", [])
+            cur.setdefault("clients", {})
             seen = {(s.get("at"), s.get("duration")) for s in cur.get("scans", [])}
             added = 0
             added_secs = 0
@@ -174,7 +209,15 @@ def merge_library(other: dict):
                     added_secs += int(s.get("duration", 0) or 0)
             cur["scan_count"] = int(cur.get("scan_count", 0)) + added
             cur["total_scan_seconds"] = int(cur.get("total_scan_seconds", 0)) + added_secs
-            cur["scans"] = cur["scans"][-100:]
+            cur["scans"] = cur["scans"][-200:]
+            rssis = [int(s.get("rssi")) for s in cur["scans"] if isinstance(s.get("rssi"), int)]
+            if rssis:
+                cur["best_rssi"] = max(rssis)
+                newest = max(cur["scans"], key=lambda s: s.get("at", ""))
+                cur["last_rssi"] = newest.get("rssi")
+            else:
+                cur["best_rssi"] = max(int(cur.get("best_rssi") or -999), int(rec.get("best_rssi") or -999))
+                cur["last_rssi"] = cur.get("last_rssi") or rec.get("last_rssi")
             for mac, crec in (rec.get("clients") or {}).items():
                 c = cur["clients"].get(mac)
                 if not c:
@@ -442,6 +485,32 @@ def log_attack(msg: str):
 # ============================================================
 # 扫描引擎
 # ============================================================
+def channel_to_frequency(channel: str) -> int:
+    """信道转中心频率(MHz)。仅覆盖 2.4G/5G（本项目网卡不涉及 6G）。"""
+    try:
+        ch = int(str(channel).split(";")[0].strip())
+    except Exception:
+        return 0
+    if 1 <= ch <= 13:
+        return 2412 + 5 * (ch - 1)
+    if ch == 14:
+        return 2484
+    if 32 <= ch <= 177:
+        return 5000 + 5 * ch
+    return 0
+
+
+def build_auth_mode(privacy: str, cipher: str, authentication: str) -> str:
+    """拼出 WiGLE 风格的加密描述，例如 [WPA2-PSK-CCMP][ESS]。"""
+    p = (privacy or "").strip().upper()
+    c = (cipher or "").strip().upper()
+    a = (authentication or "").strip().upper()
+    if not p and not c and not a:
+        return "[OPEN]"
+    parts = [x.replace(" ", "-") for x in (p, a, c) if x]
+    return "[" + "-".join(parts) + "]"
+
+
 def parse_airodump_csv(csv_file: str):
     """解析 airodump-ng CSV 文件，返回 (aps, stations)"""
     aps = []
@@ -470,16 +539,35 @@ def parse_airodump_csv(csv_file: str):
             channel = parts[3] if len(parts) > 3 else ""
             privacy = parts[5] if len(parts) > 5 else ""
             cipher = parts[6] if len(parts) > 6 else ""
+            authentication = parts[7] if len(parts) > 7 else ""
             power = parts[8] if len(parts) > 8 else ""
             essid = parts[13] if len(parts) > 13 else ""
-            if essid and bssid:
+            if bssid:
                 try:
                     pwr = int(power)
                 except Exception:
                     pwr = -99
+                def _int_or(v, d=0):
+                    try:
+                        return int(str(v).strip())
+                    except Exception:
+                        return d
                 aps.append({
-                    "bssid": bssid, "essid": essid, "channel": channel,
-                    "privacy": privacy, "cipher": cipher, "power": pwr,
+                    "bssid": bssid, "essid": essid,
+                    "channel": channel, "frequency": channel_to_frequency(channel),
+                    "speed": parts[4] if len(parts) > 4 else "",
+                    "privacy": privacy, "cipher": cipher, "authentication": authentication,
+                    "auth_mode": build_auth_mode(privacy, cipher, authentication),
+                    "power": pwr, "rssi": pwr, "best_rssi": pwr, "last_rssi": pwr,
+                    "beacons": _int_or(parts[9] if len(parts) > 9 else 0),
+                    "ivs": _int_or(parts[10] if len(parts) > 10 else 0),
+                    "lan_ip": parts[11] if len(parts) > 11 else "",
+                    "id_length": parts[12] if len(parts) > 12 else "",
+                    "key": parts[14] if len(parts) > 14 else "",
+                    "ap_first_seen": parts[1] if len(parts) > 1 else "",
+                    "ap_last_seen": parts[2] if len(parts) > 2 else "",
+                    "vendor": lookup_mac_vendor(bssid),
+                    "type": "WIFI",
                     "clients": [],
                 })
         elif section == "station" and len(parts) >= 6 and parts[0] and parts[0] != "Station MAC":
@@ -678,8 +766,27 @@ def run_scan(duration: int = 20, continuous: bool = False):
             for a in aps_new:
                 k = a["bssid"].lower()
                 old = aps_acc.get(k)
-                if old is None or a["power"] > old["power"]:
+                if old is None:
                     aps_acc[k] = a
+                    continue
+                # 最新一次采样的信号写入 last_rssi，最强值写入 best_rssi
+                old["last_rssi"] = a.get("rssi", old.get("last_rssi", -99))
+                if a.get("rssi", -99) > old.get("best_rssi", -99):
+                    old["best_rssi"] = a["rssi"]
+                    old["power"] = a["rssi"]
+                if not old.get("essid") and a.get("essid"):
+                    old["essid"] = a["essid"]
+                for f in ("vendor", "authentication", "auth_mode", "frequency", "speed", "lan_ip", "key", "id_length"):
+                    if not old.get(f) and a.get(f):
+                        old[f] = a[f]
+                old["beacons"] = max(int(old.get("beacons", 0) or 0), int(a.get("beacons", 0) or 0))
+                old["ivs"] = max(int(old.get("ivs", 0) or 0), int(a.get("ivs", 0) or 0))
+                f1 = [x for x in (old.get("ap_first_seen", ""), a.get("ap_first_seen", "")) if x]
+                if f1:
+                    old["ap_first_seen"] = min(f1)
+                l1 = [x for x in (old.get("ap_last_seen", ""), a.get("ap_last_seen", "")) if x]
+                if l1:
+                    old["ap_last_seen"] = max(l1)
             for s in st_new:
                 st_acc[s["mac"].lower()] = s
 
@@ -1676,6 +1783,14 @@ async def library_search(q: str = ""):
     for rec in lib["aps"].values():
         if ql and ql not in (str(rec.get("bssid", "")).lower() + " " + str(rec.get("essid", "")).lower()):
             continue
+        # 兼容旧库：返回时补齐新字段
+        for f, default in (("frequency", 0), ("auth_mode", ""), ("vendor", ""), ("type", "WIFI"),
+                           ("best_rssi", None), ("last_rssi", None), ("beacons", 0), ("ivs", 0), ("lan_ip", "")):
+            rec.setdefault(f, default)
+        if not rec.get("frequency"):
+            rec["frequency"] = channel_to_frequency(rec.get("channel", ""))
+        if not rec.get("auth_mode"):
+            rec["auth_mode"] = build_auth_mode(rec.get("privacy", ""), rec.get("cipher", ""), rec.get("authentication", ""))
         item = dict(rec)
         item["client_count"] = len(rec.get("clients") or {})
         items.append(item)
@@ -1892,7 +2007,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.4.1</title>
+<title>AirWave v0.4.2</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -2245,7 +2360,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.4.1</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.4.2</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -2594,7 +2709,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.4.1</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.4.2</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -2609,7 +2724,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 
 </div>
 
-<div class="footer">AirWave v0.4.1 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.4.2 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -2775,6 +2890,10 @@ async function pollScan() {
   }
 }
 
+function esc(s) {
+  return String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
 // ---- WiFi 资源库 ----
 async function loadLibrary() {
   const q = document.getElementById('lib-q').value.trim();
@@ -2794,16 +2913,25 @@ async function loadLibrary() {
     const clients = Object.values(it.clients || {});
     html += '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:10px;">'
       + '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">'
-      + '<span style="font-family:monospace;font-size:13px;color:var(--accent);">' + (it.bssid || '') + '</span>'
-      + '<strong>' + (it.essid || '(隐藏 SSID)') + '</strong>'
-      + '<span class="badge badge-blue">CH ' + (it.channel || '?') + '</span>'
+      + '<span style="font-family:monospace;font-size:13px;color:var(--accent);">' + esc(it.bssid) + '</span>'
+      + '<strong>' + esc(it.essid || '(隐藏 SSID)') + '</strong>'
+      + '<span class="badge badge-blue">CH ' + esc(it.channel || '?') + '</span>'
+      + '<span class="badge">' + (it.frequency || 0) + ' MHz</span>'
+      + '<span class="badge">' + esc(it.auth_mode || '—') + '</span>'
       + '<span class="badge" style="background:rgba(34,197,94,0.15);color:#4ade80;">扫描 ' + (it.scan_count || 0) + ' 次 / ' + Math.round((it.total_scan_seconds || 0) / 60) + ' 分钟</span>'
       + '</div>'
-      + '<div style="margin-top:8px;font-size:11px;color:var(--text3);">首次 ' + (it.first_seen || '') + ' · 最近 ' + (it.last_seen || '') + '</div>'
+      + '<div style="margin-top:8px;font-size:11px;color:var(--text3);">'
+      + (it.vendor ? esc(it.vendor) + ' · ' : '')
+      + '最佳 ' + (it.best_rssi === null || it.best_rssi === undefined ? '—' : it.best_rssi) + ' dBm / 最近 '
+      + (it.last_rssi === null || it.last_rssi === undefined ? '—' : it.last_rssi) + ' dBm'
+      + ' · Beacons ' + (it.beacons || 0) + ' / IV ' + (it.ivs || 0)
+      + (it.lan_ip ? ' · LAN ' + esc(it.lan_ip) : '') + '</div>'
+      + '<div style="margin-top:6px;font-size:11px;color:var(--text3);">首次 ' + esc(it.first_seen) + ' · 最近 ' + esc(it.last_seen) + '</div>'
       + '<div style="margin-top:10px;font-size:12px;color:var(--text2);">见过的客户端 ' + clients.length + ' 个'
-      + (clients.length ? '：' + clients.slice(0, 12).map(c => c.mac).join('、') : '') + '</div>'
+      + (clients.length ? '：' + clients.slice(0, 12).map(c => esc(c.mac)).join('、') : '') + '</div>'
       + '<div style="margin-top:8px;font-size:11px;color:var(--text3);">最近扫描：'
-      + scans.slice(-4).map(s => s.at + ' (' + s.duration + 's, ' + s.client_count + ' 客户端)').join(' · ') + '</div>'
+      + scans.slice(-4).map(s => esc(s.at) + ' (' + s.duration + 's, ' + s.client_count + ' 客户端, '
+          + (s.rssi === null || s.rssi === undefined ? '—' : s.rssi) + ' dBm)').join(' · ') + '</div>'
       + '</div>';
   });
   box.innerHTML = html;
@@ -3380,7 +3508,7 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.4.1 已启动")
+    print("  AirWave v0.4.2 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")
