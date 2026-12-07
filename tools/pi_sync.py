@@ -47,6 +47,11 @@ PUSH_FILES = [
     "开启WiFi热点模式.desktop",
 ]
 
+# 仓库根目录文件，也要跟 Pi 运行目录保持一致
+ROOT_FILES = [
+    "VERSION",
+]
+
 
 def tcp_ok(host, port=PORT, timeout=2.0):
     try:
@@ -143,6 +148,13 @@ def cmd_push(host):
         src = os.path.join(LOCAL_SRC, name)
         if not os.path.exists(src):
             print(f"skip (missing): {name}")
+            continue
+        sftp.put(src, posixpath.join(REMOTE_APP, name))
+        sent.append(name)
+    for name in ROOT_FILES:
+        src = os.path.join(LOCAL_REPO, name)
+        if not os.path.exists(src):
+            print(f"skip (missing root): {name}")
             continue
         sftp.put(src, posixpath.join(REMOTE_APP, name))
         sent.append(name)
