@@ -52,6 +52,13 @@ ROOT_FILES = [
     "VERSION",
 ]
 
+FONT_FILES = [
+    "JetBrainsMono-Regular.woff2",
+    "JetBrainsMono-Medium.woff2",
+    "JetBrainsMono-Bold.woff2",
+    "OFL.txt",
+]
+
 
 def tcp_ok(host, port=PORT, timeout=2.0):
     try:
@@ -158,6 +165,15 @@ def cmd_push(host):
             continue
         sftp.put(src, posixpath.join(REMOTE_APP, name))
         sent.append(name)
+    remote_fonts = posixpath.join(REMOTE_APP, "fonts")
+    ensure_dir(sftp, remote_fonts)
+    for name in FONT_FILES:
+        src = os.path.join(LOCAL_SRC, "fonts", name)
+        if not os.path.exists(src):
+            print(f"skip (missing font): {name}")
+            continue
+        sftp.put(src, posixpath.join(remote_fonts, name))
+        sent.append("fonts/" + name)
     sftp.close()
     run(client, f"chmod +x {REMOTE_APP}/*.sh; chown -R kali:kali {REMOTE_APP}")
     rc, out, _ = run(client, f"grep -c '\\-D 2 --force' {REMOTE_APP}/main.py")

@@ -4,7 +4,7 @@
   <p><strong>WiFi WPA2 安全测试自动化工具</strong></p>
   <p>
     <a href="https://github.com/proapgandistic/AirWave/releases">
-      <img src="https://img.shields.io/badge/release-v0.6.8-blue.svg" alt="Release">
+      <img src="https://img.shields.io/badge/release-v0.6.9-blue.svg" alt="Release">
     </a>
     <a href="https://github.com/proapgandistic/AirWave/blob/master/LICENSE">
       <img src="https://img.shields.io/badge/license-GPLv3-green.svg" alt="License">
@@ -184,6 +184,13 @@ AirWave/
 ```
 
 ## 版本历史
+
+### v0.6.9 (2026-12-08)
+- 全局英文与数字统一为 JetBrains Mono；字体随服务本地加载，不依赖系统安装或外网
+- 内置 Regular / Medium / Bold 三档字重，Mac、Windows 与手机显示一致
+- 中文继续回退到系统无衬线字体，不做整页等宽化
+- 关闭代码字体连字，BSSID、MAC、哈希和扫描编号不会出现 `::`、`->` 等串字
+- 所有内联 `monospace` 和 SVG 标注统一到同一套 `--font-code` / `--font-ui` 字体栈
 
 ### v0.6.8 (2026-12-08)
 - 热点/AP 新增本地角色识别：运营商光猫/家庭网关、小米路由器/AP、IoT 设备热点、DIRECT 直连热点、隐藏热点等，均带置信度与判断依据

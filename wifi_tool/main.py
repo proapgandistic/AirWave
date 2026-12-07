@@ -19,7 +19,7 @@ import re
 import select
 import uuid
 from pathlib import Path
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
@@ -37,6 +37,7 @@ SCANS_DIR.mkdir(exist_ok=True)
 LIBRARY_DIR = BASE_DIR / "library"
 LIBRARY_DIR.mkdir(exist_ok=True)
 LIBRARY_FILE = LIBRARY_DIR / "wifi_library.json"
+FONTS_DIR = BASE_DIR / "fonts"
 library_lock = threading.Lock()
 
 DEFAULT_CONFIG = {
@@ -2276,6 +2277,17 @@ class AttackModel(BaseModel):
     hash_mode: str = "22000"
 
 
+@app.get("/fonts/{filename}")
+async def font_file(filename: str):
+    safe_name = Path(filename).name
+    fpath = FONTS_DIR / safe_name
+    if not fpath.is_file():
+        raise HTTPException(status_code=404, detail="font not found")
+    media_type = "font/woff2" if safe_name.endswith(".woff2") else "text/plain; charset=utf-8"
+    return FileResponse(str(fpath), media_type=media_type,
+                        headers={"Cache-Control": "public, max-age=31536000, immutable"})
+
+
 @app.get("/", response_class=HTMLResponse)
 async def index():
     return HTMLResponse(content=HTML_PAGE, headers={"Cache-Control": "no-store, max-age=0"})
@@ -2795,8 +2807,29 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.6.8</title>
+<title>AirWave v0.6.9</title>
 <style>
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'JetBrains Mono';
+  src: url('/fonts/JetBrainsMono-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
 :root {
   --bg: #0d1117;
   --bg2: #161b22;
@@ -2810,10 +2843,15 @@ HTML_PAGE = r"""
   --red: #f85149;
   --yellow: #d29922;
   --purple: #bc8cff;
+  --font-latin: 'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono';
+  --font-code: var(--font-latin), monospace;
+  --font-ui: var(--font-latin), -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
 }
 * { margin:0; padding:0; box-sizing:border-box; }
 body {
-  font-family: 'Cascadia Code', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-family: var(--font-ui);
+  font-variant-ligatures: none;
+  font-feature-settings: "liga" 0, "calt" 0;
   background: var(--bg);
   color: var(--text);
   min-height: 100vh;
@@ -2963,7 +3001,7 @@ tr:hover { background: var(--bg3); }
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 16px;
-  font-family: 'Cascadia Code', 'Consolas', monospace;
+  font-family: var(--font-code);
   font-size: 12px;
   line-height: 1.6;
   max-height: 400px;
@@ -2983,7 +3021,7 @@ tr:hover { background: var(--bg3); }
   font-size: 36px;
   font-weight: 700;
   color: var(--green);
-  font-family: 'Cascadia Code', monospace;
+  font-family: var(--font-code);
   letter-spacing: 4px;
   margin: 16px 0;
 }
@@ -3024,12 +3062,12 @@ tr:hover { background: var(--bg3); }
   position: relative;
 }
 .known-card .k-ssid { font-size: 16px; font-weight: 600; margin-bottom: 4px; }
-.known-card .k-bssid { font-size: 11px; color: var(--text2); font-family: monospace; margin-bottom: 12px; }
+.known-card .k-bssid { font-size: 11px; color: var(--text2); font-family: var(--font-code); margin-bottom: 12px; }
 .known-card .k-password {
   font-size: 22px;
   font-weight: 700;
   color: var(--green);
-  font-family: monospace;
+  font-family: var(--font-code);
   letter-spacing: 2px;
 }
 .known-card .k-meta { font-size: 11px; color: var(--text2); margin-top: 8px; }
@@ -3050,7 +3088,7 @@ tr:hover { background: var(--bg3); }
   color: var(--accent);
   cursor: pointer;
   padding: 0;
-  font-family: monospace;
+  font-family: var(--font-code);
   font-size: 11px;
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -3244,7 +3282,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.6.8</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:var(--font-code);">v0.6.9</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -3440,7 +3478,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
       </div>
       <div id="attack-progress" style="display:none; margin-top:16px;">
         <div class="progress-bar"><div class="fill" id="attack-progress-fill" style="width:0%"></div></div>
-        <div id="attack-progress-text" style="font-size:12px;color:var(--text2);margin-top:6px;font-family:'Cascadia Code',monospace;"></div>
+        <div id="attack-progress-text" style="font-size:12px;color:var(--text2);margin-top:6px;font-family:var(--font-code);"></div>
       </div>
     </div>
 
@@ -3467,7 +3505,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
         <span id="lib-updated" style="margin-left:auto;font-size:12px;color:var(--text2);font-weight:normal;">永久保存 · 按 BSSID 查询</span>
       </div>
       <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;">
-        <input id="lib-q" placeholder="输入 BSSID 或 SSID，例如 9C:9D:7E:7D:70:E3" style="flex:1;min-width:220px;padding:10px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;color:var(--text);font-family:monospace;">
+        <input id="lib-q" placeholder="输入 BSSID 或 SSID，例如 9C:9D:7E:7D:70:E3" style="flex:1;min-width:220px;padding:10px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;color:var(--text);font-family:var(--font-code);">
         <button class="btn btn-primary" onclick="loadLibrary()">查询</button>
         <button class="btn btn-ghost" onclick="exportLibrary()">导出库</button>
         <button class="btn btn-ghost" onclick="document.getElementById('lib-file').click()">导入别人的库</button>
@@ -3648,7 +3686,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.6.8</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:var(--font-code);">v0.6.9</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -3676,7 +3714,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
   </div>
 </div>
 
-<div class="footer">AirWave v0.6.8 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.6.9 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -3836,11 +3874,11 @@ async function loadScanHistory() {
       else if (s.status === 'error') statusBadge = '<span class="badge" style="background:rgba(239,68,68,0.16);color:#f87171;">出错</span>';
       html += '<div style="display:flex;align-items:center;justify-content:space-between;padding:10px 14px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;margin-bottom:8px;">'
         + '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">'
-        + '<span style="font-family:monospace;font-size:12px;color:var(--text);">' + esc(timeInfo) + '</span>'
+        + '<span style="font-family:var(--font-code);font-size:12px;color:var(--text);">' + esc(timeInfo) + '</span>'
         + '<span class="badge badge-blue">' + s.ap_count + ' AP</span>'
         + '<span class="badge" style="background:rgba(34,197,94,0.15);color:#4ade80;font-size:10px;">' + (s.duration || 0) + ' 秒</span>'
         + statusBadge
-        + (idText ? '<span style="font-family:monospace;font-size:10px;color:var(--text3);">#' + esc(idText) + '</span>' : '')
+        + (idText ? '<span style="font-family:var(--font-code);font-size:10px;color:var(--text3);">#' + esc(idText) + '</span>' : '')
         + '<span style="color:var(--text3);font-size:11px;">' + s.size_kb + 'KB</span>'
         + '</div>'
         + '<div style="display:flex;gap:8px;">'
@@ -3983,12 +4021,12 @@ function clientDetailTable(clients) {
     probed = probed || '—';
     const rand = c.is_random ? ' <span class="badge" style="background:rgba(250,204,21,0.15);color:#facc15;font-size:9px;padding:0 4px;">随机MAC</span>' : '';
     rows += '<tr>'
-      + '<td style="font-family:monospace;font-size:11px;white-space:nowrap;"><button class="link-btn" onclick="openDeviceDetail(\'' + esc(c.mac) + '\')">' + esc(c.mac) + '</button>' + rand + '</td>'
+      + '<td style="font-family:var(--font-code);font-size:11px;white-space:nowrap;"><button class="link-btn" onclick="openDeviceDetail(\'' + esc(c.mac) + '\')">' + esc(c.mac) + '</button>' + rand + '</td>'
       + '<td>' + deviceTypeBadge(c) + '</td>'
       + '<td style="font-size:11px;color:var(--text2);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(c.vendor || '') + '">' + esc(c.vendor || '未知') + '</td>'
       + '<td style="font-size:11px;white-space:nowrap;"><span style="color:' + rssiColor(best) + '">' + (best === null || best === undefined ? '—' : best) + '</span>'
       + ' / <span style="color:' + rssiColor(last) + '">' + (last === null || last === undefined ? '—' : last) + '</span> dBm</td>'
-      + '<td style="font-size:11px;font-family:monospace;">' + (c.packets || 0) + '</td>'
+      + '<td style="font-size:11px;font-family:var(--font-code);">' + (c.packets || 0) + '</td>'
       + '<td style="font-size:11px;">' + (c.seen === undefined ? '—' : c.seen) + '</td>'
       + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(c.sta_first_seen || c.first_seen || '—') + '</td>'
       + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(c.sta_last_seen || c.last_seen || '—') + '</td>'
@@ -4101,12 +4139,12 @@ function renderLibraryDevices() {
     const sig = d.best_rssi !== null && d.best_rssi !== undefined ? d.best_rssi : d.last_rssi;
     const rand = d.is_random ? ' <span class="badge badge-yellow" style="font-size:9px;">随机MAC</span>' : '';
     html += '<tr>'
-      + '<td style="font-family:monospace;font-size:11px;white-space:nowrap;"><button class="link-btn" onclick="openDeviceDetail(\'' + esc(d.mac) + '\')">' + esc(d.mac) + '</button>' + rand + '</td>'
+      + '<td style="font-family:var(--font-code);font-size:11px;white-space:nowrap;"><button class="link-btn" onclick="openDeviceDetail(\'' + esc(d.mac) + '\')">' + esc(d.mac) + '</button>' + rand + '</td>'
       + '<td>' + deviceTypeBadge(d) + '</td>'
       + '<td style="font-size:11px;white-space:nowrap;">' + stateBadge + '<div style="font-size:10px;color:var(--text3);margin-top:3px;">' + ap + '</div></td>'
       + '<td style="font-size:11px;color:var(--text2);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(d.vendor || '未知') + '</td>'
       + '<td><span class="badge" style="background:' + rssiBg(sig) + ';color:' + rssiTone(sig) + ';font-size:10px;">' + (sig === null || sig === undefined ? '—' : sig) + ' dBm</span></td>'
-      + '<td style="font-size:11px;font-family:monospace;">' + (d.packets || 0) + '</td>'
+      + '<td style="font-size:11px;font-family:var(--font-code);">' + (d.packets || 0) + '</td>'
       + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(d.sta_first_seen || d.first_seen || '—') + '</td>'
       + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(d.sta_last_seen || d.last_seen || '—') + '</td>'
       + '<td style="font-size:10px;color:#fbbf24;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(probed) + '">' + esc(probed) + '</td>'
@@ -4151,7 +4189,7 @@ function openDeviceDetail(mac) {
       const rand = dev.is_random ? ' <span class="badge badge-yellow" style="font-size:10px;">随机 MAC</span>' : '';
       const current = assoc
         ? '<div class="detail-note ok"><b>当前关联 AP：</b>' + esc(dev.current_essid || '(隐藏 SSID)')
-          + ' <span style="font-family:monospace;">' + esc(dev.current_bssid || '') + '</span>'
+          + ' <span style="font-family:var(--font-code);">' + esc(dev.current_bssid || '') + '</span>'
           + '<br>最近确认：' + esc(dev.last_associated_at || '—') + '</div>'
         : '<div class="detail-note warn"><b>当前未关联任何 AP。</b>这台设备只在发送 Probe Request 寻找网络；下面列出的 SSID 不能当作它现在连接的网络。</div>';
       let hist = dev.probe_history;
@@ -4190,7 +4228,7 @@ function openDeviceDetail(mac) {
       });
       body.innerHTML =
         '<div class="modal-head" style="margin-bottom:8px;">'
-        + '<div><span style="font-family:monospace;font-size:14px;color:var(--accent);">' + esc(dev.mac || mac) + '</span>' + rand
+        + '<div><span style="font-family:var(--font-code);font-size:14px;color:var(--accent);">' + esc(dev.mac || mac) + '</span>' + rand
         + '<div style="font-size:11px;color:var(--text2);margin-top:4px;">' + esc(dev.vendor || '未知厂商') + '</div></div>'
         + '<div style="margin-left:auto;">' + stateBadge + '</div></div>'
         + '<div class="detail-section" style="border-top:none;padding-top:0;margin-top:0;">'
@@ -4273,7 +4311,7 @@ function renderLibrary() {
     const clients = Object.values(it.clients || {});
     html += '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:10px;">'
       + '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">'
-      + '<span style="font-family:monospace;font-size:13px;color:var(--accent);">' + esc(it.bssid) + '</span>'
+      + '<span style="font-family:var(--font-code);font-size:13px;color:var(--accent);">' + esc(it.bssid) + '</span>'
       + '<strong>' + esc(it.essid || '(隐藏 SSID)') + '</strong>'
       + '<span class="badge badge-blue">CH ' + esc(it.channel || '?') + '</span>'
       + '<span class="badge">' + (it.frequency || 0) + ' MHz</span>'
@@ -4360,10 +4398,10 @@ function deviceTopologySvg(d) {
     s += '<circle cx="352" cy="' + ay + '" r="4" fill="' + color + '"/>';
     const name = (ap.essid || '(隐藏 SSID)').slice(0, 18);
     s += '<text x="364" y="' + (ay + 1) + '" font-size="11" fill="#cbd5e1">' + esc(name) + '</text>';
-    s += '<text x="364" y="' + (ay + 15) + '" font-size="10" fill="#94a3b8" font-family="monospace">CH' + esc(ap.channel) + ' · ' + esc(ap.bssid) + '</text>';
+    s += '<text x="364" y="' + (ay + 15) + '" font-size="10" fill="#94a3b8" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace">CH' + esc(ap.channel) + ' · ' + esc(ap.bssid) + '</text>';
   });
   s += '<rect x="8" y="' + (cy - 19) + '" width="164" height="38" rx="9" fill="#0f172a" stroke="#3b82f6"/>';
-  s += '<text x="16" y="' + (cy - 4) + '" font-size="11" fill="#93c5fd" font-family="monospace">' + esc(d.mac) + '</text>';
+  s += '<text x="16" y="' + (cy - 4) + '" font-size="11" fill="#93c5fd" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace">' + esc(d.mac) + '</text>';
   s += '<text x="16" y="' + (cy + 11) + '" font-size="10" fill="#94a3b8">' + esc((d.vendor || '未知厂商').slice(0, 22)) + '</text>';
   s += '</svg>';
   return s;
@@ -4476,7 +4514,7 @@ function renderAPTopology() {
     html += '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:10px;">'
       + '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">'
       + '<strong>' + esc(ap.essid || '(隐藏 SSID)') + '</strong>'
-      + '<span style="font-family:monospace;font-size:13px;color:var(--accent);">' + esc(ap.bssid) + '</span>'
+      + '<span style="font-family:var(--font-code);font-size:13px;color:var(--accent);">' + esc(ap.bssid) + '</span>'
       + '<span class="badge badge-blue">CH ' + esc(ap.channel || '?') + '</span>'
       + '<span class="badge">' + (ap.frequency || 0) + ' MHz</span>'
       + '<span class="badge">' + esc(ap.auth_mode || '—') + '</span>'
@@ -4607,7 +4645,7 @@ function overviewNodeSvg(d, p) {
   return '<g style="cursor:pointer" onclick="openDeviceDetail(\'' + esc(d.mac) + '\')">'
     + '<rect x="' + (p.x - 58) + '" y="' + (p.y - 7) + '" width="116" height="15" rx="7" fill="' + fill + '" stroke="' + color + '" stroke-opacity="0.8"/>'
     + '<circle cx="' + (p.x - 48) + '" cy="' + p.y + '" r="2.2" fill="' + color + '"/>'
-    + '<text x="' + (p.x - 42) + '" y="' + (p.y + 3.5) + '" font-size="9" font-family="monospace" fill="#e2e8f0">' + esc(shortMac(d.mac)) + '</text>'
+    + '<text x="' + (p.x - 42) + '" y="' + (p.y + 3.5) + '" font-size="9" font-family="Cascadia Code, JetBrains Mono, Consolas, monospace" fill="#e2e8f0">' + esc(shortMac(d.mac)) + '</text>'
     + '<title>' + esc(title) + '</title>'
     + '</g>';
 }
@@ -4797,7 +4835,7 @@ function openOverviewAP(index) {
       ? '<span class="badge" style="background:rgba(34,197,94,0.18);color:#4ade80;font-size:10px;">最新</span>'
       : '';
     html += '<div class="detail-section"><h4>'
-      + esc(ap.essid || '(隐藏 SSID)') + ' <span style="font-family:monospace;font-weight:400;color:var(--accent);">' + esc(ap.bssid) + '</span> '
+      + esc(ap.essid || '(隐藏 SSID)') + ' <span style="font-family:var(--font-code);font-weight:400;color:var(--accent);">' + esc(ap.bssid) + '</span> '
       + getBandBadge(ap.channel) + ' ' + latestBadge + ' ' + deviceTypeBadge(ap)
       + ' <span class="badge" style="background:rgba(59,130,246,0.15);color:#60a5fa;font-size:10px;">客户端 ' + clients.length + '</span>'
       + '</h4>';
@@ -4819,7 +4857,7 @@ function openOverviewAP(index) {
           + '<td>' + deviceTypeBadge(c) + '</td>'
           + '<td>' + esc(c.vendor || '未知') + '</td>'
           + '<td>' + (pwr === null || pwr === undefined ? '—' : pwr) + ' dBm</td>'
-          + '<td style="font-family:monospace;font-size:10px;">' + (c.packets || 0) + '</td></tr>';
+          + '<td style="font-family:var(--font-code);font-size:10px;">' + (c.packets || 0) + '</td></tr>';
       });
       html += '<div style="margin-top:10px;font-size:12px;color:var(--text2);">当前关联客户端 (' + clients.length + ')</div>'
         + '<div style="overflow-x:auto;"><table style="min-width:620px;"><thead><tr><th>MAC</th><th>类型</th><th>厂商</th><th>信号</th><th>包数</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
@@ -4855,7 +4893,7 @@ function renderTopology() {
     const n = d.aps.length;
     html += '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:10px;">'
       + '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">'
-      + '<span style="font-family:monospace;font-size:13px;color:var(--accent);">' + esc(d.mac) + '</span>'
+      + '<span style="font-family:var(--font-code);font-size:13px;color:var(--accent);">' + esc(d.mac) + '</span>'
       + '<span class="badge ' + (n > 1 ? 'badge-green' : 'badge-blue') + '">跨 ' + n + ' 个热点</span>'
       + (d.best_rssi !== undefined ? '<span class="badge" style="background:' + rssiBg(d.best_rssi) + ';color:' + rssiTone(d.best_rssi) + ';">最强 ' + d.best_rssi + ' dBm</span>' : '')
       + (d.vendor ? '<span style="font-size:11px;color:var(--text2);">' + esc(d.vendor) + '</span>' : '')
@@ -4941,11 +4979,11 @@ function renderUnassociated(stations) {
     const pwr = s.power !== undefined ? s.power : s.last_rssi;
     const rand = s.is_random ? ' <span class="badge badge-yellow" style="font-size:9px;">随机MAC</span>' : '';
     rows += '<tr>'
-      + '<td style="font-family:monospace;font-size:11px;white-space:nowrap;"><button class="link-btn" onclick="openDeviceDetail(\'' + esc(s.mac) + '\')">' + esc(s.mac) + '</button>' + rand + '</td>'
+      + '<td style="font-family:var(--font-code);font-size:11px;white-space:nowrap;"><button class="link-btn" onclick="openDeviceDetail(\'' + esc(s.mac) + '\')">' + esc(s.mac) + '</button>' + rand + '</td>'
       + '<td>' + deviceTypeBadge(s) + '</td>'
       + '<td style="font-size:11px;color:var(--text2);">' + esc(s.vendor || '未知') + '</td>'
       + '<td><span class="badge" style="background:' + rssiBg(pwr) + ';color:' + rssiTone(pwr) + ';font-size:10px;">' + (pwr === null || pwr === undefined ? '—' : pwr) + ' dBm</span></td>'
-      + '<td style="font-size:11px;font-family:monospace;">' + (s.packets || 0) + '</td>'
+      + '<td style="font-size:11px;font-family:var(--font-code);">' + (s.packets || 0) + '</td>'
       + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(s.sta_first_seen || '—') + '</td>'
       + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(s.sta_last_seen || '—') + '</td>'
       + '<td style="font-size:10px;color:#fbbf24;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(probed) + '">' + esc(probed) + '</td>'
@@ -5003,7 +5041,7 @@ function renderAPs(aps) {
     html += '<tr id="' + rowId + '" style="cursor:pointer" onclick="toggleAPDetail(' + idx + ')">'
       + '<td>' + signalBars(ap.power) + ' <span style="color:' + rssiTone(ap.power) + ';font-size:11px;font-weight:600">' + ap.power + ' dBm</span></td>'
       + '<td style="font-weight:500">' + escapeHtml(ap.essid) + ' ' + getBandBadge(ap.channel) + '</td>'
-      + '<td style="font-family:monospace;font-size:12px;color:var(--text2)">' + ap.bssid + '</td>'
+      + '<td style="font-family:var(--font-code);font-size:12px;color:var(--text2)">' + ap.bssid + '</td>'
       + '<td>' + ap.channel + '</td>'
       + '<td>' + badge + '</td>'
       + '<td>' + wpsBadge + '</td>'
@@ -5078,7 +5116,7 @@ function selectTarget(bssid, channel, essid) {
   currentTarget = {bssid, channel, essid};
   document.getElementById('attack-target').innerHTML =
     `<span style="color:var(--text);font-weight:500">${escapeHtml(essid)}</span>
-     <span style="color:var(--text2);font-family:monospace;font-size:12px;margin-left:12px">${bssid}</span>
+     <span style="color:var(--text2);font-family:var(--font-code);font-size:12px;margin-left:12px">${bssid}</span>
      <span class="badge badge-blue" style="margin-left:12px">CH ${channel}</span>`;
   document.getElementById('attack-btn').disabled = false;
   switchTab('attack');
@@ -5244,7 +5282,7 @@ async function pollAttack() {
       document.getElementById('attack-result').innerHTML = `
         <div class="result-card">
           <div class="ssid">${escapeHtml(data.result.essid)}</div>
-          <div style="color:var(--text2);font-size:13px;font-family:monospace">${data.result.bssid}</div>
+          <div style="color:var(--text2);font-size:13px;font-family:var(--font-code)">${data.result.bssid}</div>
           <div class="password">${escapeHtml(data.result.password)}</div>
           <div class="meta">已保存到「已知 WiFi」列表</div>
         </div>`;
@@ -5271,7 +5309,7 @@ async function pollAttack() {
           ${rows.length ? `
             <div style="color:var(--text);font-weight:500;margin:14px 0 6px">抓包诊断</div>
             <table style="width:100%;font-size:13px;border-collapse:collapse">
-              ${rows.map(([k,v]) => `<tr><td style="color:var(--text2);padding:3px 0">${k}</td><td style="text-align:right;font-family:monospace">${v}</td></tr>`).join('')}
+              ${rows.map(([k,v]) => `<tr><td style="color:var(--text2);padding:3px 0">${k}</td><td style="text-align:right;font-family:var(--font-code)">${v}</td></tr>`).join('')}
             </table>` : ''}
           ${missing.length ? `
             <div style="color:var(--text);font-weight:500;margin:14px 0 6px">EAPOL 还缺什么</div>
@@ -5325,7 +5363,7 @@ async function loadAssets() {
       ? '<span class="badge badge-green">哈希</span>'
       : '<span class="badge badge-blue">抓包</span>';
     html += '<tr>'
-      + '<td style="font-family:monospace;font-size:12px;">' + escapeHtml(f.name) + '</td>'
+      + '<td style="font-family:var(--font-code);font-size:12px;">' + escapeHtml(f.name) + '</td>'
       + '<td>' + badge + '</td>'
       + '<td>' + f.size_human + '</td>'
       + '<td style="color:var(--text2);font-size:12px;">' + f.modified + '</td>'
@@ -5357,7 +5395,7 @@ async function crackAsset(filename) {
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.tab')[2].classList.add('active');
   document.getElementById('panel-attack').classList.add('active');
-  document.getElementById('attack-target').innerHTML = '<span style="color:var(--text);font-weight:500;">从资产文件破解</span><span style="color:var(--text2);font-family:monospace;font-size:12px;margin-left:12px;">' + filename + '</span>';
+  document.getElementById('attack-target').innerHTML = '<span style="color:var(--text);font-weight:500;">从资产文件破解</span><span style="color:var(--text2);font-family:var(--font-code);font-size:12px;margin-left:12px;">' + filename + '</span>';
   document.getElementById('attack-btn').disabled = true;
   document.getElementById('attack-result').innerHTML = '';
   document.getElementById('attack-log').innerHTML = '';
@@ -5501,7 +5539,7 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.6.8 已启动")
+    print("  AirWave v0.6.9 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")
