@@ -163,19 +163,24 @@ def merge_library(other: dict):
             rec_f = rec.get("first_seen", "") or cur.get("first_seen", "")
             cur["first_seen"] = min([x for x in (cur_f, rec_f) if x] or [""])
             cur["last_seen"] = max(cur.get("last_seen", "") or "", rec.get("last_seen", "") or "")
-            cur["scan_count"] = int(cur.get("scan_count", 0)) + int(rec.get("scan_count", 0))
-            cur["total_scan_seconds"] = int(cur.get("total_scan_seconds", 0)) + int(rec.get("total_scan_seconds", 0))
             seen = {(s.get("at"), s.get("duration")) for s in cur.get("scans", [])}
+            added = 0
+            added_secs = 0
             for s in rec.get("scans", []):
                 if (s.get("at"), s.get("duration")) not in seen:
                     cur["scans"].append(s)
+                    seen.add((s.get("at"), s.get("duration")))
+                    added += 1
+                    added_secs += int(s.get("duration", 0) or 0)
+            cur["scan_count"] = int(cur.get("scan_count", 0)) + added
+            cur["total_scan_seconds"] = int(cur.get("total_scan_seconds", 0)) + added_secs
             cur["scans"] = cur["scans"][-100:]
             for mac, crec in (rec.get("clients") or {}).items():
                 c = cur["clients"].get(mac)
                 if not c:
                     cur["clients"][mac] = crec
                 else:
-                    c["seen"] = int(c.get("seen", 0)) + int(crec.get("seen", 0))
+                    c["seen"] = max(int(c.get("seen", 0)), int(crec.get("seen", 0)))
                     c["last_seen"] = max(c.get("last_seen", "") or "", crec.get("last_seen", "") or "")
                     cf = [x for x in (c.get("first_seen", ""), crec.get("first_seen", "")) if x]
                     c["first_seen"] = min(cf) if cf else ""
@@ -1887,7 +1892,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.4.0</title>
+<title>AirWave v0.4.1</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -2240,7 +2245,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.4.0</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.4.1</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -2589,7 +2594,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.4.0</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.4.1</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -2604,7 +2609,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 
 </div>
 
-<div class="footer">AirWave v0.4.0 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.4.1 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -2735,7 +2740,7 @@ async function pollScan() {
   if (data.status === 'scanning') {
     const elapsed = Math.floor((Date.now()/1000) - (data.started_at || Date.now()/1000));
     const apCount = data.aps ? data.aps.length : 0;
-    document.getElementById('scan-info').textContent = '已扫描 ' + elapsed + ' 秒 / 发现 ' + apCount + ' 个 AP（实时刷新）';
+    document.getElementById('scan-info').textContent = '已扫描 ' + elapsed + ' 秒 / 发现 ' + apCount + ' 个 AP' + (data.continuous ? ' · 持续模式（点停止结束并入库）' : '（实时刷新）');
     if (data.aps && data.aps.length) renderAPs(data.aps);
   } else if (data.status === 'done') {
     clearInterval(scanPoller);
@@ -2752,7 +2757,7 @@ async function pollScan() {
       document.getElementById('scan-status').innerHTML = '已加载历史扫描结果（' + (data.loaded_timestamp || '') + '），共 ' + data.aps.length + ' 个 AP';
     } else {
       document.getElementById('scan-status').className = 'status-box status-success';
-      document.getElementById('scan-status').innerHTML = '扫描完成，共发现 ' + data.aps.length + ' 个 AP';
+      document.getElementById('scan-status').innerHTML = '扫描完成，共发现 ' + data.aps.length + ' 个 AP，已写入资源库';
     }
     document.getElementById('scan-info').textContent = '';
     loadScanHistory();
@@ -3375,7 +3380,7 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.4.0 已启动")
+    print("  AirWave v0.4.1 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")
