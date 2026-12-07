@@ -201,11 +201,11 @@ ssh <windows-user>@<windows-ip> whoami
 ### 安装 Hashcat
 
 1. 从 https://hashcat.net/files/hashcat-6.2.6.7z 下载
-2. 解压到工作目录，例如 `C:\Users\<user>\Desktop\wifi_windows_test\hashcat-6.2.6\`
+2. 解压到工作目录，例如 `C:\Users\<user>\Desktop\AirWave\hashcat-6.2.6\`
 3. 确认 `hashcat.exe` 存在
 4. 确认 NVIDIA 驱动已安装（`nvidia-smi` 能看到 GPU）
 
-> **注意**：所有 Hashcat 相关数据（哈希、输出、日志）必须放在 `wifi_windows_test` 目录，不要放 Temp。
+> **注意**：所有 Hashcat 相关数据（哈希、输出、日志）必须放在 `AirWave` 目录，不要放 Temp。
 
 ## 使用流程
 
@@ -213,7 +213,7 @@ ssh <windows-user>@<windows-ip> whoami
 
 打开 Web UI → 「配置」页面 → 填写：
 - Windows IP / 端口 / 用户名 / 密码
-- Hashcat 路径（例如 `C:\Users\7950x\Desktop\software i like\wifi_windows_test\hashcat-6.2.6\hashcat.exe`）
+- Hashcat 路径（例如 `C:\Users\7950x\Desktop\software i like\AirWave\hashcat-6.2.6\hashcat.exe`）
 - 扫描时长、实时刷新间隔、持续扫描开关
 - deauth 轮数/帧数/等待时间
 - Hashcat 掩码（默认 `?d?d?d?d?d?d?d?d` 8 位纯数字）
@@ -326,7 +326,7 @@ wifi_tool/
 - **Start-Process 后台运行会立刻退出**：Windows OpenSSH 非交互式会话中，用 `Start-Process` 启动的后台进程会在输出 `starting` 后立刻消失。必须**前台直接运行 hashcat**，SSH 连接等待完成后从 stdout 解析结果。
 - **SCP 路径不能有空格问题**：上传哈希到 hashcat 目录下，用相对路径（`.\wifi_attack_hash.hc22000`）执行，避免路径空格导致失败。
 - **Linux 解析 Windows 路径**：`os.path.dirname()` 在 Linux 上不认 Windows 反斜杠 `\`，需要先 `replace("\\","/")` 再 `rsplit("/",1)`。
-- **所有数据放工作目录**：哈希、输出、日志全部放在 `wifi_windows_test` 目录，绝对不要放 `C:\Windows\Temp\`。
+- **所有数据放工作目录**：哈希、输出、日志全部放在 `AirWave` 目录，绝对不要放 `C:\Windows\Temp\`。
 
 ### 前端开发
 - **Python 字符串替换要匹配实际内容**：多次替换失败是因为 old_string 用了"以为已经替换过"的新版本内容，而实际文件还是旧版。替换前必须 Read 确认实际内容。
