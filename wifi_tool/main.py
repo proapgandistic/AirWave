@@ -2053,7 +2053,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.5.3</title>
+<title>AirWave v0.6.0</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -2406,7 +2406,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.5.3</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.6.0</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -2627,6 +2627,11 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
         <button id="lib-view-cards" class="btn btn-sm btn-primary" onclick="setLibView('cards')">热点视图</button>
         <button id="lib-view-topo" class="btn btn-sm btn-ghost" onclick="setLibView('topology')">设备拓扑</button>
       </div>
+      <div id="topo-modebar" style="display:none;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
+        <span style="font-size:11px;color:var(--text3);">拓扑视角</span>
+        <button id="topo-mode-ap" class="btn btn-sm btn-ghost" onclick="setTopoMode('ap')">热点为中心</button>
+        <button id="topo-mode-device" class="btn btn-sm btn-ghost" onclick="setTopoMode('device')">设备为中心</button>
+      </div>
       <div id="lib-sortbar" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
         <span style="font-size:11px;color:var(--text3);">排序</span>
         <button class="btn btn-sm btn-ghost lib-sort" data-field="first_seen" data-label="首次发现" onclick="setLibSort('first_seen')">首次发现</button>
@@ -2769,7 +2774,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.5.3</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.6.0</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -2784,7 +2789,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 
 </div>
 
-<div class="footer">AirWave v0.5.3 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.6.0 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -2982,6 +2987,7 @@ let libItems = [];
 let libSortField = 'last_seen';
 let libSortDir = 'desc';
 let libView = 'cards';
+let topoMode = 'device';
 
 function authRank(a) {
   const s = (a || '').toUpperCase();
@@ -3028,11 +3034,18 @@ function setLibView(view) {
   renderLibrary();
 }
 
+function setTopoMode(mode) {
+  topoMode = mode;
+  renderTopology();
+}
+
 function renderLibrary() {
   const cardsBtn = document.getElementById('lib-view-cards');
   const topoBtn = document.getElementById('lib-view-topo');
   cardsBtn.className = 'btn btn-sm ' + (libView === 'cards' ? 'btn-primary' : 'btn-ghost');
   topoBtn.className = 'btn btn-sm ' + (libView === 'topology' ? 'btn-primary' : 'btn-ghost');
+  const modebar = document.getElementById('topo-modebar');
+  modebar.style.display = libView === 'topology' ? 'flex' : 'none';
   if (libView === 'topology') {
     document.getElementById('lib-sortbar').style.display = 'none';
     renderTopology();
@@ -3132,7 +3145,104 @@ function deviceTopologySvg(d) {
   return s;
 }
 
+function rssiTone(v) {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return '#64748b';
+  const n = Number(v);
+  if (n >= -55) return '#4ade80';
+  if (n >= -70) return '#fbbf24';
+  return '#f87171';
+}
+
+function apTopologySvg(ap) {
+  const all = Object.values(ap.clients || {}).sort((a, b) => {
+    const va = a.last_rssi === null || a.last_rssi === undefined ? -999 : a.last_rssi;
+    const vb = b.last_rssi === null || b.last_rssi === undefined ? -999 : b.last_rssi;
+    return vb - va;
+  });
+  const shown = all.slice(0, 12);
+  const cols = shown.length > 6 ? 2 : 1;
+  const perCol = Math.ceil(shown.length / cols) || 1;
+  const rowH = 44;
+  const h = 104 + perCol * rowH;
+  const apX = 340;
+  const apBottom = 70;
+  const xs = cols === 2 ? [170, 510] : [340];
+  let s = '<svg viewBox="0 0 680 ' + h + '" style="width:100%;max-width:700px;height:auto;display:block;margin-top:8px;">';
+  // 中心热点节点
+  s += '<rect x="' + (apX - 120) + '" y="10" width="240" height="60" rx="9" fill="#0f172a" stroke="#3b82f6"/>';
+  s += '<text x="' + (apX - 110) + '" y="30" font-size="12" fill="#e2e8f0">' + esc((ap.essid || '(隐藏 SSID)').slice(0, 26)) + '</text>';
+  s += '<text x="' + (apX - 110) + '" y="46" font-size="10" fill="#93c5fd" font-family="monospace">' + esc(ap.bssid) + '</text>';
+  s += '<text x="' + (apX - 110) + '" y="61" font-size="10" fill="#94a3b8">CH' + esc(ap.channel || '?') + ' · ' + esc(ap.auth_mode || '—') + ' · ' + all.length + ' 客户端</text>';
+  if (!shown.length) {
+    s += '<text x="340" y="92" text-anchor="middle" font-size="11" fill="#64748b">本次记录中没有捕获到客户端</text>';
+    s += '</svg>';
+    return s;
+  }
+  shown.forEach((c, i) => {
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    const x = xs[col];
+    const y = 104 + row * rowH;
+    const color = rssiTone(c.last_rssi);
+    const rssi = c.last_rssi === null || c.last_rssi === undefined ? '—' : c.last_rssi + ' dBm';
+    const w = color === '#4ade80' ? 2.2 : (color === '#fbbf24' ? 1.6 : 1.1);
+    s += '<line x1="' + apX + '" y1="' + apBottom + '" x2="' + x + '" y2="' + (y - 14) + '" stroke="' + color + '" stroke-opacity="0.55" stroke-width="' + w + '"/>';
+    s += '<rect x="' + (x - 145) + '" y="' + (y - 14) + '" width="290" height="36" rx="8" fill="#0b1220" stroke="' + color + '" stroke-opacity="0.65"/>';
+    s += '<text x="' + (x - 136) + '" y="' + (y - 1) + '" font-size="10.5" fill="#e2e8f0" font-family="monospace">' + esc(c.mac) + '</text>';
+    s += '<text x="' + (x - 136) + '" y="' + (y + 13) + '" font-size="9.5" fill="' + color + '">' + esc(rssi)
+       + ' · ' + esc((c.vendor || '未知厂商').slice(0, 18)) + ' · 包 ' + (c.packets || 0) + '</text>';
+  });
+  s += '</svg>';
+  return s;
+}
+
+function renderAPTopology() {
+  const aps = [...libItems].sort((a, b) => {
+    const ca = Object.keys(a.clients || {}).length;
+    const cb = Object.keys(b.clients || {}).length;
+    if (cb !== ca) return cb - ca;
+    return String(b.last_seen || '') > String(a.last_seen || '') ? 1 : -1;
+  });
+  const totalClients = aps.reduce((n, ap) => n + Object.keys(ap.clients || {}).length, 0);
+  const withClients = aps.filter(ap => Object.keys(ap.clients || {}).length).length;
+  document.getElementById('lib-status').textContent = '热点 ' + aps.length + ' 个 · 有客户端的热点 ' + withClients
+    + ' 个 · 客户端记录 ' + totalClients + ' 条';
+  const box = document.getElementById('lib-list');
+  if (!aps.length) {
+    box.innerHTML = '<div class="empty-state"><div class="icon">📡</div><div>库里还没有热点记录，先扫描一次</div></div>';
+    return;
+  }
+  let html = '';
+  aps.forEach(ap => {
+    const clients = Object.values(ap.clients || {});
+    html += '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:10px;">'
+      + '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">'
+      + '<strong>' + esc(ap.essid || '(隐藏 SSID)') + '</strong>'
+      + '<span style="font-family:monospace;font-size:13px;color:var(--accent);">' + esc(ap.bssid) + '</span>'
+      + '<span class="badge badge-blue">CH ' + esc(ap.channel || '?') + '</span>'
+      + '<span class="badge">' + (ap.frequency || 0) + ' MHz</span>'
+      + '<span class="badge">' + esc(ap.auth_mode || '—') + '</span>'
+      + '<span class="badge" style="background:rgba(34,197,94,0.15);color:#4ade80;">客户端 ' + clients.length + '</span>'
+      + '<span class="badge" style="background:var(--bg3);color:var(--text2);">最佳 ' + (ap.best_rssi === null || ap.best_rssi === undefined ? '—' : ap.best_rssi) + ' dBm</span>'
+      + '</div>'
+      + '<div style="margin-top:6px;font-size:11px;color:var(--text3);">首次 ' + esc(ap.first_seen || '—')
+      + ' · 最近 ' + esc(ap.last_seen || '—') + ' · 记录 ' + (ap.scan_count || 0) + ' 次</div>'
+      + apTopologySvg(ap)
+      + (clients.length > 12 ? '<div style="margin-top:4px;font-size:11px;color:var(--text3);">另有 ' + (clients.length - 12) + ' 个客户端未显示</div>' : '')
+      + '</div>';
+  });
+  box.innerHTML = html;
+}
+
 function renderTopology() {
+  const apBtn = document.getElementById('topo-mode-ap');
+  const devBtn = document.getElementById('topo-mode-device');
+  apBtn.className = 'btn btn-sm ' + (topoMode === 'ap' ? 'btn-primary' : 'btn-ghost');
+  devBtn.className = 'btn btn-sm ' + (topoMode === 'device' ? 'btn-primary' : 'btn-ghost');
+  if (topoMode === 'ap') {
+    renderAPTopology();
+    return;
+  }
   const devices = buildDevices(libItems);
   const multi = devices.filter(d => d.aps.length > 1).length;
   document.getElementById('lib-status').textContent = '设备 ' + devices.length + ' 台 · 跨 2 个及以上热点 ' + multi + ' 台';
@@ -3745,7 +3855,7 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.5.3 已启动")
+    print("  AirWave v0.6.0 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")
