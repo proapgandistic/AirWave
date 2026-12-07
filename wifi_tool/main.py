@@ -8,6 +8,7 @@ FastAPI + 内嵌 Web UI，绑定 0.0.0.0:8000
   - 公网:     路由器端口映射 8000 -> Kali
 """
 
+import csv
 import subprocess
 import threading
 import itertools
@@ -157,12 +158,33 @@ def record_scan_to_library(aps: list, started_at: float, duration: int):
                 if not mac:
                     continue
                 cl_macs.append(mac)
-                crec = rec["clients"].get(mac) or {"mac": mac, "vendor": c.get("vendor", ""),
-                                                  "first_seen": now_str, "last_seen": now_str, "seen": 0,
-                                                  "best_rssi": None, "last_rssi": None,
-                                                  "packets": 0, "is_random": False}
+                crec = rec["clients"].get(mac)
+                if crec is None:
+                    crec = {"mac": mac, "vendor": c.get("vendor", ""),
+                            "first_seen": now_str, "last_seen": now_str, "seen": 0,
+                            "best_rssi": None, "last_rssi": None,
+                            "packets": 0, "is_random": False,
+                            "sta_first_seen": "", "sta_last_seen": "",
+                            "probed_essids": []}
                 crec["vendor"] = c.get("vendor") or crec.get("vendor", "")
-                crec["last_seen"] = now_str
+                sta_first = str(c.get("sta_first_seen") or "").strip()
+                sta_last = str(c.get("sta_last_seen") or "").strip()
+                if sta_first:
+                    crec["sta_first_seen"] = sta_first
+                    crec["first_seen"] = min(str(crec.get("first_seen") or sta_first), sta_first)
+                if sta_last:
+                    crec["sta_last_seen"] = sta_last
+                    crec["last_seen"] = max(str(crec.get("last_seen") or sta_last), sta_last, now_str)
+                else:
+                    crec["last_seen"] = now_str
+                probed_raw = c.get("probed_essids") or []
+                if isinstance(probed_raw, str):
+                    probed_raw = [x.strip() for x in probed_raw.split(",") if x.strip()]
+                probed = list(crec.get("probed_essids") or [])
+                for p in probed_raw:
+                    if p and p not in probed:
+                        probed.append(p)
+                crec["probed_essids"] = probed[:30]
                 crec["seen"] = int(crec.get("seen", 0)) + 1
                 try:
                     crssi = int(c.get("power", -99))
@@ -522,6 +544,14 @@ def build_auth_mode(privacy: str, cipher: str, authentication: str) -> str:
     return "[" + "-".join(parts) + "]"
 
 
+def parse_csv_line(line: str) -> List[str]:
+    """按 CSV 规则解析单行，兼容带逗号/引号的 SSID；失败时退回简单切分。"""
+    try:
+        return [x.strip() for x in next(csv.reader([line]))]
+    except Exception:
+        return [x.strip() for x in line.split(",")]
+
+
 def parse_airodump_csv(csv_file: str):
     """解析 airodump-ng CSV 文件，返回 (aps, stations)"""
     aps = []
@@ -544,7 +574,7 @@ def parse_airodump_csv(csv_file: str):
             continue
         if not line.strip():
             continue
-        parts = [x.strip() for x in line.split(",")]
+        parts = parse_csv_line(line)
         if section == "ap" and len(parts) >= 14 and parts[0] and parts[0] != "BSSID":
             bssid = parts[0]
             channel = parts[3] if len(parts) > 3 else ""
@@ -587,6 +617,9 @@ def parse_airodump_csv(csv_file: str):
             sta_power = parts[3] if len(parts) > 3 else ""
             sta_packets = parts[4] if len(parts) > 4 else "0"
             sta_bssid = parts[5] if len(parts) > 5 else ""
+            sta_first = parts[1] if len(parts) > 1 else ""
+            sta_last = parts[2] if len(parts) > 2 else ""
+            probed = ", ".join(x for x in parts[6:] if x.strip())
             try:
                 sta_pwr = int(sta_power)
             except Exception:
@@ -601,6 +634,9 @@ def parse_airodump_csv(csv_file: str):
                     "power": sta_pwr,
                     "packets": sta_pkts,
                     "bssid": sta_bssid,
+                    "sta_first_seen": sta_first,
+                    "sta_last_seen": sta_last,
+                    "probed_essids": probed,
                     "vendor": lookup_mac_vendor(sta_mac),
                     "is_random": is_random_mac(sta_mac),
                 })
@@ -2053,7 +2089,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.6.0</title>
+<title>AirWave v0.6.1</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -2406,7 +2442,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.6.0</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.6.1</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -2774,7 +2810,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.6.0</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.6.1</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -2789,7 +2825,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 
 </div>
 
-<div class="footer">AirWave v0.6.0 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.6.1 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -3009,6 +3045,40 @@ function libSortValue(it, f) {
   return String(it[f] || '');
 }
 
+function clientDetailTable(clients) {
+  const rssiNum = v => (v === null || v === undefined || !Number.isFinite(Number(v))) ? -999 : Number(v);
+  const list = [...clients].sort((a, b) => {
+    const av = a.last_rssi !== undefined && a.last_rssi !== null ? a.last_rssi : a.power;
+    const bv = b.last_rssi !== undefined && b.last_rssi !== null ? b.last_rssi : b.power;
+    return rssiNum(bv) - rssiNum(av);
+  });
+  let rows = '';
+  list.forEach(c => {
+    const last = (c.last_rssi !== undefined && c.last_rssi !== null) ? c.last_rssi : c.power;
+    const best = (c.best_rssi !== undefined && c.best_rssi !== null) ? c.best_rssi : last;
+    const rssiColor = v => (Number(v) >= -55 ? '#4ade80' : Number(v) >= -70 ? '#facc15' : '#f87171');
+    let probed = c.probed_essids;
+    if (Array.isArray(probed)) probed = probed.join(', ');
+    probed = probed || '—';
+    const rand = c.is_random ? ' <span class="badge" style="background:rgba(250,204,21,0.15);color:#facc15;font-size:9px;padding:0 4px;">随机MAC</span>' : '';
+    rows += '<tr>'
+      + '<td style="font-family:monospace;font-size:11px;white-space:nowrap;">' + esc(c.mac) + rand + '</td>'
+      + '<td style="font-size:11px;color:var(--text2);max-width:150px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(c.vendor || '') + '">' + esc(c.vendor || '未知') + '</td>'
+      + '<td style="font-size:11px;white-space:nowrap;"><span style="color:' + rssiColor(best) + '">' + (best === null || best === undefined ? '—' : best) + '</span>'
+      + ' / <span style="color:' + rssiColor(last) + '">' + (last === null || last === undefined ? '—' : last) + '</span> dBm</td>'
+      + '<td style="font-size:11px;font-family:monospace;">' + (c.packets || 0) + '</td>'
+      + '<td style="font-size:11px;">' + (c.seen === undefined ? '—' : c.seen) + '</td>'
+      + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(c.sta_first_seen || c.first_seen || '—') + '</td>'
+      + '<td style="font-size:10px;color:var(--text3);white-space:nowrap;">' + esc(c.sta_last_seen || c.last_seen || '—') + '</td>'
+      + '<td style="font-size:10px;color:var(--text2);max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + esc(probed) + '">' + esc(probed) + '</td>'
+      + '</tr>';
+  });
+  return '<div style="overflow-x:auto;margin-top:8px;">'
+    + '<table style="margin:0;min-width:760px;"><thead><tr>'
+    + '<th>客户端 MAC</th><th>厂商</th><th>信号 最强/最近</th><th>包数</th><th>观测</th><th>首次</th><th>最近</th><th>探测过的 SSID</th>'
+    + '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+
 async function loadLibrary() {
   const q = document.getElementById('lib-q').value.trim();
   const r = await fetch('/api/library?q=' + encodeURIComponent(q), {cache: 'no-store'});
@@ -3091,8 +3161,10 @@ function renderLibrary() {
       + ' · Beacons ' + (it.beacons || 0) + ' / IV ' + (it.ivs || 0)
       + (it.lan_ip ? ' · LAN ' + esc(it.lan_ip) : '') + '</div>'
       + '<div style="margin-top:6px;font-size:11px;color:var(--text3);">首次 ' + esc(it.first_seen || '—') + ' · 最近 ' + esc(it.last_seen || '—') + '</div>'
-      + '<div style="margin-top:10px;font-size:12px;color:var(--text2);">见过的客户端 ' + clients.length + ' 个'
-      + (clients.length ? '：' + clients.slice(0, 12).map(c => esc(c.mac)).join('、') : '') + '</div>'
+      + '<details style="margin-top:10px;">'
+      + '<summary style="cursor:pointer;font-size:12px;color:var(--text2);font-weight:500;">客户端详情 ' + clients.length + ' 个（点开展开）</summary>'
+      + (clients.length ? clientDetailTable(clients) : '<div style="margin-top:8px;font-size:11px;color:var(--text3);">本热点还没有捕获到客户端</div>')
+      + '</details>'
       + '<div style="margin-top:8px;font-size:11px;color:var(--text3);">最近扫描：'
       + scans.slice(-4).map(s => esc(s.at) + ' (' + s.duration + 's, ' + s.client_count + ' 客户端, '
           + (s.rssi === null || s.rssi === undefined ? '—' : s.rssi) + ' dBm)').join(' · ') + '</div>'
@@ -3378,18 +3450,7 @@ function renderAPs(aps) {
     if (cc > 0 && ap.clients) {
       html += '<div style="padding:12px 16px;border-left:3px solid var(--accent)">';
       html += '<div style="font-size:12px;color:var(--text2);margin-bottom:8px;font-weight:500">关联客户端 (' + cc + ')</div>';
-      html += '<table style="margin:0"><thead><tr><th>客户端 MAC</th><th>厂商</th><th>信号</th><th>数据包</th></tr></thead><tbody>';
-      ap.clients.forEach(c => {
-        const vendor = c.vendor || '未知';
-        const randTag = c.is_random ? '<span class="badge" style="background:rgba(250,204,21,0.15);color:#facc15;font-size:9px;padding:0 4px;margin-left:4px;">随机MAC</span>' : '';
-        html += '<tr>'
-          + '<td style="font-family:monospace;font-size:12px">' + c.mac + randTag + '</td>'
-          + '<td style="font-size:11px;color:var(--text2);max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="' + vendor + '">' + vendor + '</td>'
-          + '<td><span style="color:' + (c.power > -60 ? '#4ade80' : c.power > -75 ? '#facc15' : '#f87171') + '">' + c.power + ' dBm</span></td>'
-          + '<td style="font-family:monospace;font-size:12px">' + c.packets + '</td>'
-          + '</tr>';
-      });
-      html += '</tbody></table></div>';
+      html += clientDetailTable(ap.clients);
     } else {
       html += '<div style="padding:12px 16px;color:var(--text3);font-size:12px">暂无关联客户端（可能是新 AP 或客户端处于休眠）</div>';
     }
@@ -3855,7 +3916,7 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.6.0 已启动")
+    print("  AirWave v0.6.1 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")
