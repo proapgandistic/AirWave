@@ -10,13 +10,14 @@ FastAPI + 内嵌 Web UI，绑定 0.0.0.0:8000
 
 import subprocess
 import threading
+import itertools
 import time
 import json
 import os
 import re
 import select
 from pathlib import Path
-from fastapi import FastAPI
+from fastapi import FastAPI, UploadFile, File
 from fastapi.responses import HTMLResponse, FileResponse
 from pydantic import BaseModel
 from typing import Optional, List, Dict, Any
@@ -31,13 +32,17 @@ ASSETS_DIR = BASE_DIR / "assets"
 ASSETS_DIR.mkdir(exist_ok=True)
 SCANS_DIR = BASE_DIR / "scans"
 SCANS_DIR.mkdir(exist_ok=True)
+LIBRARY_DIR = BASE_DIR / "library"
+LIBRARY_DIR.mkdir(exist_ok=True)
+LIBRARY_FILE = LIBRARY_DIR / "wifi_library.json"
+library_lock = threading.Lock()
 
 DEFAULT_CONFIG = {
     "windows_host": "",
     "windows_user": "",
     "windows_password": "",
     "windows_port": 22,
-    "hashcat_path": "C:\\Users\\7950x\\Desktop\\software i like\\wifi_windows_test\\hashcat-6.2.6\\hashcat.exe",
+    "hashcat_path": "C:\\Users\\7950x\\Desktop\\software i like\\AirWave\\hashcat-6.2.6\\hashcat.exe",
     "hashcat_mask": "?d?d?d?d?d?d?d?d",
     "hashcat_mode": "22000",
     "hashcat_workload": 2,
@@ -77,6 +82,105 @@ def load_known() -> list:
 
 def save_known(lst: list):
     KNOWN_FILE.write_text(json.dumps(lst, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+# ---- WiFi 资源库（永久记录每个 AP 的扫描历史与见过的客户端） ----
+
+def load_library() -> dict:
+    try:
+        if LIBRARY_FILE.exists():
+            data = json.loads(LIBRARY_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("aps"), dict):
+                return {"version": 1, "updated_at": data.get("updated_at", ""), "aps": data["aps"]}
+    except Exception:
+        pass
+    return {"version": 1, "updated_at": "", "aps": {}}
+
+
+def save_library(lib: dict):
+    tmp = LIBRARY_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(lib, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, LIBRARY_FILE)
+
+
+def record_scan_to_library(aps: list, started_at: float, duration: int):
+    if not aps:
+        return
+    started_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started_at))
+    now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+    with library_lock:
+        lib = load_library()
+        for ap in aps:
+            bssid = (ap.get("bssid") or "").strip()
+            if not bssid:
+                continue
+            key = bssid.lower()
+            rec = lib["aps"].get(key)
+            if not rec:
+                rec = {"bssid": bssid, "essid": ap.get("essid", ""), "channel": str(ap.get("channel", "")),
+                       "first_seen": started_str, "last_seen": now_str, "scan_count": 0,
+                       "total_scan_seconds": 0, "scans": [], "clients": {}}
+                lib["aps"][key] = rec
+            rec["essid"] = ap.get("essid") or rec.get("essid", "")
+            rec["channel"] = str(ap.get("channel") or rec.get("channel", ""))
+            rec["first_seen"] = rec.get("first_seen") or started_str
+            rec["last_seen"] = now_str
+            rec["scan_count"] = int(rec.get("scan_count", 0)) + 1
+            rec["total_scan_seconds"] = int(rec.get("total_scan_seconds", 0)) + max(1, int(duration))
+            cl_macs = []
+            for c in (ap.get("clients") or []):
+                mac = (c.get("mac") or "").strip().lower()
+                if not mac:
+                    continue
+                cl_macs.append(mac)
+                crec = rec["clients"].get(mac) or {"mac": mac, "vendor": c.get("vendor", ""),
+                                                  "first_seen": now_str, "last_seen": now_str, "seen": 0}
+                crec["vendor"] = c.get("vendor") or crec.get("vendor", "")
+                crec["last_seen"] = now_str
+                crec["seen"] = int(crec.get("seen", 0)) + 1
+                rec["clients"][mac] = crec
+            rec["scans"].append({"at": started_str, "duration": max(1, int(duration)),
+                                 "client_count": len(cl_macs), "clients": cl_macs[:50]})
+            rec["scans"] = rec["scans"][-100:]
+        lib["updated_at"] = now_str
+        save_library(lib)
+
+
+def merge_library(other: dict):
+    with library_lock:
+        lib = load_library()
+        for key, rec in (other.get("aps") or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            k = (rec.get("bssid") or key).lower()
+            cur = lib["aps"].get(k)
+            if not cur:
+                lib["aps"][k] = rec
+                continue
+            cur["essid"] = cur.get("essid") or rec.get("essid", "")
+            cur["channel"] = cur.get("channel") or rec.get("channel", "")
+            cur_f = cur.get("first_seen", "") or rec.get("first_seen", "")
+            rec_f = rec.get("first_seen", "") or cur.get("first_seen", "")
+            cur["first_seen"] = min([x for x in (cur_f, rec_f) if x] or [""])
+            cur["last_seen"] = max(cur.get("last_seen", "") or "", rec.get("last_seen", "") or "")
+            cur["scan_count"] = int(cur.get("scan_count", 0)) + int(rec.get("scan_count", 0))
+            cur["total_scan_seconds"] = int(cur.get("total_scan_seconds", 0)) + int(rec.get("total_scan_seconds", 0))
+            seen = {(s.get("at"), s.get("duration")) for s in cur.get("scans", [])}
+            for s in rec.get("scans", []):
+                if (s.get("at"), s.get("duration")) not in seen:
+                    cur["scans"].append(s)
+            cur["scans"] = cur["scans"][-100:]
+            for mac, crec in (rec.get("clients") or {}).items():
+                c = cur["clients"].get(mac)
+                if not c:
+                    cur["clients"][mac] = crec
+                else:
+                    c["seen"] = int(c.get("seen", 0)) + int(crec.get("seen", 0))
+                    c["last_seen"] = max(c.get("last_seen", "") or "", crec.get("last_seen", "") or "")
+                    cf = [x for x in (c.get("first_seen", ""), crec.get("first_seen", "")) if x]
+                    c["first_seen"] = min(cf) if cf else ""
+        lib["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        save_library(lib)
 
 
 def ssh_cmd(cfg: dict) -> list:
@@ -557,8 +661,9 @@ def run_scan(duration: int = 20, continuous: bool = False):
 
         # 分两遍扫：先 2.4G 再 5G。单遍 ab 全频跳频道时每个信道只停留零点几秒，
         # 空闲客户端几乎抓不到（实测 45 秒只看到 1 个，2.4G 单遍能看到 4~7 个）。
-        bands = [("bg", max(10, int(duration * 0.55)), "/tmp/wifiscan_bg"),
-                 ("a", max(10, duration - max(10, int(duration * 0.55))), "/tmp/wifiscan_a")]
+        base_duration = duration if duration and duration > 0 else int(config.get("scan_duration", 45))
+        bands = [("bg", max(10, int(base_duration * 0.55)), "/tmp/wifiscan_bg"),
+                 ("a", max(10, base_duration - max(10, int(base_duration * 0.55))), "/tmp/wifiscan_a")]
         refresh_interval = max(1, int(config.get("scan_refresh", 2)))
         aps_acc: Dict[str, Any] = {}
         st_acc: Dict[str, Any] = {}
@@ -588,7 +693,8 @@ def run_scan(duration: int = 20, continuous: bool = False):
                 scan_state["aps"] = aps_list
                 scan_state["elapsed"] = int(elapsed)
 
-        for band, secs, prefix in bands:
+        band_seq = itertools.cycle(bands) if continuous else bands
+        for band, secs, prefix in band_seq:
             if scan_stop_flag:
                 break
             subprocess.run(["sudo", "bash", "-c", f"rm -f {prefix}-*"], capture_output=True)
@@ -625,6 +731,11 @@ def run_scan(duration: int = 20, continuous: bool = False):
 
         # 保存扫描结果到历史记录（用开始时间做文件名，记录开始/结束时间和真实时长）
         actual_duration = int(time.time() - start_time)
+        # 写入永久 WiFi 资源库（每次扫描一条记录，累计客户端）
+        try:
+            record_scan_to_library(aps, start_time, actual_duration)
+        except Exception:
+            pass
         started_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start_time))
         ended_str = time.strftime("%Y-%m-%d %H:%M:%S")
         scan_ts = time.strftime("%Y%m%d_%H%M%S", time.localtime(start_time))
@@ -1053,7 +1164,7 @@ def run_attack(bssid: str, channel: int, essid: str, params: Optional[dict] = No
         win_host = config.get("windows_host", "").strip()
         win_user = config.get("windows_user", "").strip()
         win_port = str(config.get("windows_port", 22))
-        hashcat_path = config.get("hashcat_path", "C:\\Users\\7950x\\Desktop\\software i like\\wifi_windows_test\\hashcat-6.2.6\\hashcat.exe")
+        hashcat_path = config.get("hashcat_path", "C:\\Users\\7950x\\Desktop\\software i like\\AirWave\\hashcat-6.2.6\\hashcat.exe")
         mask = config.get("hashcat_mask", "?d?d?d?d?d?d?d?d")
         mode = config.get("hashcat_mode", "22000")
 
@@ -1065,7 +1176,7 @@ def run_attack(bssid: str, channel: int, essid: str, params: Optional[dict] = No
 
         log_attack(f"上传哈希到 {win_user}@{win_host}...")
 
-        # 工作目录 = hashcat.exe 上两级（wifi_windows_test 目录）
+        # 工作目录 = hashcat.exe 上两级（AirWave 目录）
         _hp = hashcat_path.replace("\\", "/")
         work_dir = _hp.rsplit("/", 2)[0]
         hashcat_dir = _hp.rsplit("/", 1)[0]
@@ -1387,7 +1498,7 @@ class ConfigModel(BaseModel):
     windows_user: str = ""
     windows_password: str = ""
     windows_port: int = 22
-    hashcat_path: str = "C:\\Users\\7950x\\Desktop\\software i like\\wifi_windows_test\\hashcat-6.2.6\\hashcat.exe"
+    hashcat_path: str = "C:\\Users\\7950x\\Desktop\\software i like\\AirWave\\hashcat-6.2.6\\hashcat.exe"
     hashcat_mask: str = "?d?d?d?d?d?d?d?d"
     hashcat_mode: str = "22000"
     hashcat_workload: int = 2
@@ -1549,6 +1660,43 @@ async def stop_scan():
     global scan_stop_flag
     scan_stop_flag = True
     return {"ok": True}
+
+
+@app.get("/api/library")
+async def library_search(q: str = ""):
+    """按 BSSID/ESSID 查询永久 WiFi 资源库。"""
+    lib = load_library()
+    ql = (q or "").strip().lower()
+    items = []
+    for rec in lib["aps"].values():
+        if ql and ql not in (str(rec.get("bssid", "")).lower() + " " + str(rec.get("essid", "")).lower()):
+            continue
+        item = dict(rec)
+        item["client_count"] = len(rec.get("clients") or {})
+        items.append(item)
+    items.sort(key=lambda x: x.get("last_seen", ""), reverse=True)
+    return {"ok": True, "count": len(items), "updated_at": lib.get("updated_at", ""), "items": items}
+
+
+@app.get("/api/library/export")
+def library_export():
+    lib = load_library()
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    out = LIBRARY_DIR / f"airwave_library_{stamp}.json"
+    out.write_text(json.dumps(lib, ensure_ascii=False, indent=1), encoding="utf-8")
+    return FileResponse(str(out), media_type="application/json", filename=out.name)
+
+
+@app.post("/api/library/import")
+async def library_import(file: UploadFile = File(...)):
+    try:
+        data = json.loads((await file.read()).decode("utf-8"))
+    except Exception as e:
+        return {"ok": False, "error": f"JSON 解析失败: {e}"}
+    if not isinstance(data, dict) or not isinstance(data.get("aps"), dict):
+        return {"ok": False, "error": "格式不对：需要包含 aps 字段"}
+    merge_library(data)
+    return {"ok": True, "aps": len(load_library()["aps"])}
 
 
 @app.get("/api/scan/status")
@@ -1739,7 +1887,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.3.2</title>
+<title>AirWave v0.4.0</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -2092,12 +2240,13 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.3.2</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.4.0</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
     <button class="tab" onclick="switchTab('attack')">攻击</button>
     <button class="tab" onclick="switchTab('known')">已知 WiFi</button>
+    <button class="tab" onclick="switchTab('library')">资源库</button>
     <button class="tab" onclick="switchTab('config')">配置</button>
     <button class="tab" onclick="switchTab('about')">About</button>
   </div>
@@ -2115,7 +2264,8 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
         <span>就绪，点击下方按钮开始扫描</span>
       </div>
       <div style="display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
-        <button id="scan-btn" class="btn btn-primary" onclick="toggleScan()">开始持续扫描</button>
+        <button id="scan-btn" class="btn btn-primary" onclick="toggleScan()">扫描一次（45 秒）</button>
+        <button id="scan-cont-btn" class="btn btn-ghost" onclick="continueScan()">继续扫描（不停）</button>
         <button class="btn btn-ghost" onclick="toggleScanHistory()" style="font-size:13px;">📂 历史扫描 (<span id="history-count">0</span>)</button>
         <span style="color:var(--text2); font-size:13px;" id="scan-info"></span>
       </div>
@@ -2291,6 +2441,25 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     </div>
   </div>
 
+  <!-- WiFi 资源库 -->
+  <div id="panel-library" class="panel">
+    <div class="card">
+      <div class="card-title">
+        <span>WiFi 资源库</span>
+        <span id="lib-updated" style="margin-left:auto;font-size:12px;color:var(--text2);font-weight:normal;">永久保存 · 按 BSSID 查询</span>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:14px;">
+        <input id="lib-q" placeholder="输入 BSSID 或 SSID，例如 9C:9D:7E:7D:70:E3" style="flex:1;min-width:220px;padding:10px 12px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;color:var(--text);font-family:monospace;">
+        <button class="btn btn-primary" onclick="loadLibrary()">查询</button>
+        <button class="btn btn-ghost" onclick="exportLibrary()">导出库</button>
+        <button class="btn btn-ghost" onclick="document.getElementById('lib-file').click()">导入别人的库</button>
+        <input type="file" id="lib-file" accept=".json,application/json" style="display:none" onchange="importLibrary(this)">
+      </div>
+      <div id="lib-status" style="font-size:12px;color:var(--text2);margin-bottom:10px;"></div>
+      <div id="lib-list"></div>
+    </div>
+  </div>
+
   <!-- 配置面板 -->
   <div id="panel-config" class="panel">
     <div class="card">
@@ -2420,7 +2589,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.3.2</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.4.0</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -2435,7 +2604,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 
 </div>
 
-<div class="footer">AirWave v0.3.2 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.4.0 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -2450,6 +2619,7 @@ function switchTab(name) {
   event.target.classList.add('active');
   document.getElementById('panel-' + name).classList.add('active');
   if (name === 'known') loadKnown();
+  if (name === 'library') loadLibrary();
   if (name === 'assets') loadAssets();
   if (name === 'config') loadConfig();
 }
@@ -2461,33 +2631,47 @@ async function toggleScan() {
   if (isScanning) {
     await stopScan();
   } else {
-    await startScan();
+    await startScan(false);
   }
 }
 
-async function startScan() {
+async function continueScan() {
+  if (isScanning) await stopScan();
+  await startScan(true);
+}
+
+async function startScan(continuous) {
   isScanning = true;
   const btn = document.getElementById('scan-btn');
-  btn.disabled = true;
+  const cont = document.getElementById('scan-cont-btn');
+  btn.disabled = false;
   btn.textContent = '停止扫描';
   btn.className = 'btn btn-danger';
-  document.getElementById('scan-info').textContent = '持续扫描中，每 ' + (document.getElementById('cfg-refresh')?.value || 2) + ' 秒刷新';
+  cont.disabled = true;
+  document.getElementById('scan-info').textContent = continuous ? '持续扫描中（不停），点「停止扫描」结束并入库' : '扫描一次，完成后自动写入资源库';
   document.getElementById('scan-status').className = 'status-box status-running';
   document.getElementById('scan-status').innerHTML = '<span class="spinner"></span> 正在扫描周围 WiFi...';
   document.getElementById('ap-list').innerHTML = '';
-  await fetch('/api/scan/start', {method: 'POST'});
+  const dur = parseInt(document.getElementById('cfg-scan')?.value) || 45;
+  await fetch('/api/scan/start', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({continuous: continuous ? true : false, duration: continuous ? 0 : dur})
+  });
   if (scanPoller) clearInterval(scanPoller);
   scanPoller = setInterval(pollScan, 1000);
-  btn.disabled = false;
 }
 
 async function stopScan() {
   await fetch('/api/scan/stop', {method: 'POST'});
   isScanning = false;
   const btn = document.getElementById('scan-btn');
-  btn.disabled = true;
-  btn.textContent = '开始扫描';
+  const cont = document.getElementById('scan-cont-btn');
+  btn.disabled = false;
+  btn.textContent = '扫描一次（45 秒）';
   btn.className = 'btn btn-primary';
+  cont.disabled = false;
+  document.getElementById('scan-info').textContent = '已停止，结果已写入资源库';
 }
 
 function toggleScanHistory() {
@@ -2558,8 +2742,10 @@ async function pollScan() {
     isScanning = false;
     const btn = document.getElementById('scan-btn');
     btn.disabled = false;
-    btn.textContent = '重新持续扫描';
+    btn.textContent = '扫描一次（45 秒）';
     btn.className = 'btn btn-primary';
+    const cont = document.getElementById('scan-cont-btn');
+    if (cont) cont.disabled = false;
     renderAPs(data.aps);
     if (data.source === 'loaded') {
       document.getElementById('scan-status').className = 'status-box status-success';
@@ -2575,11 +2761,61 @@ async function pollScan() {
     isScanning = false;
     const btn = document.getElementById('scan-btn');
     btn.disabled = false;
-    btn.textContent = '开始持续扫描';
+    btn.textContent = '扫描一次（45 秒）';
     btn.className = 'btn btn-primary';
+    const cont = document.getElementById('scan-cont-btn');
+    if (cont) cont.disabled = false;
     document.getElementById('scan-status').className = 'status-box status-failed';
     document.getElementById('scan-status').textContent = '扫描失败: ' + (data.error || '');
   }
+}
+
+// ---- WiFi 资源库 ----
+async function loadLibrary() {
+  const q = document.getElementById('lib-q').value.trim();
+  const r = await fetch('/api/library?q=' + encodeURIComponent(q));
+  const d = await r.json();
+  const items = d.items || [];
+  document.getElementById('lib-updated').textContent = '永久保存 · 更新于 ' + (d.updated_at || '—');
+  document.getElementById('lib-status').textContent = (q ? ('匹配 ' + items.length + ' 个 BSSID') : ('共 ' + items.length + ' 个 BSSID'));
+  const box = document.getElementById('lib-list');
+  if (!items.length) {
+    box.innerHTML = '<div class="empty-state"><div class="icon">🗂️</div><div>库里还没有这个 BSSID 的记录，先扫描一次</div></div>';
+    return;
+  }
+  let html = '';
+  items.forEach(it => {
+    const scans = it.scans || [];
+    const clients = Object.values(it.clients || {});
+    html += '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:10px;">'
+      + '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">'
+      + '<span style="font-family:monospace;font-size:13px;color:var(--accent);">' + (it.bssid || '') + '</span>'
+      + '<strong>' + (it.essid || '(隐藏 SSID)') + '</strong>'
+      + '<span class="badge badge-blue">CH ' + (it.channel || '?') + '</span>'
+      + '<span class="badge" style="background:rgba(34,197,94,0.15);color:#4ade80;">扫描 ' + (it.scan_count || 0) + ' 次 / ' + Math.round((it.total_scan_seconds || 0) / 60) + ' 分钟</span>'
+      + '</div>'
+      + '<div style="margin-top:8px;font-size:11px;color:var(--text3);">首次 ' + (it.first_seen || '') + ' · 最近 ' + (it.last_seen || '') + '</div>'
+      + '<div style="margin-top:10px;font-size:12px;color:var(--text2);">见过的客户端 ' + clients.length + ' 个'
+      + (clients.length ? '：' + clients.slice(0, 12).map(c => c.mac).join('、') : '') + '</div>'
+      + '<div style="margin-top:8px;font-size:11px;color:var(--text3);">最近扫描：'
+      + scans.slice(-4).map(s => s.at + ' (' + s.duration + 's, ' + s.client_count + ' 客户端)').join(' · ') + '</div>'
+      + '</div>';
+  });
+  box.innerHTML = html;
+}
+
+function exportLibrary() { window.location = '/api/library/export'; }
+
+async function importLibrary(input) {
+  const f = input.files[0];
+  if (!f) return;
+  const fd = new FormData();
+  fd.append('file', f);
+  const r = await fetch('/api/library/import', {method: 'POST', body: fd});
+  const d = await r.json();
+  document.getElementById('lib-status').textContent = d.ok ? ('导入成功，库内共 ' + d.aps + ' 个 BSSID') : ('导入失败：' + (d.error || ''));
+  input.value = '';
+  loadLibrary();
 }
 
 function setSort(field) {
@@ -3139,7 +3375,7 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.3.2 已启动")
+    print("  AirWave v0.4.0 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")

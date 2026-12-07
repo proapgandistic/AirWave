@@ -22,6 +22,7 @@ assets/
 
 # 扫描记录
 scans/
+library/
 
 # 日志
 logs/
