@@ -4,7 +4,7 @@
   <p><strong>WiFi WPA2 安全测试自动化工具</strong></p>
   <p>
     <a href="https://github.com/proapgandistic/AirWave/releases">
-      <img src="https://img.shields.io/badge/release-v0.2.2-blue.svg" alt="Release">
+      <img src="https://img.shields.io/badge/release-v0.6.8-blue.svg" alt="Release">
     </a>
     <a href="https://github.com/proapgandistic/AirWave/blob/master/LICENSE">
       <img src="https://img.shields.io/badge/license-GPLv3-green.svg" alt="License">
@@ -184,6 +184,30 @@ AirWave/
 ```
 
 ## 版本历史
+
+### v0.6.8 (2026-12-08)
+- 热点/AP 新增本地角色识别：运营商光猫/家庭网关、小米路由器/AP、IoT 设备热点、DIRECT 直连热点、隐藏热点等，均带置信度与判断依据
+- 热点详情、资源库卡片、热点为中心拓扑同步显示 AP 类型与厂商；同一 SSID 的不同 BSSID 区分 2.4G/5G、客户端数和“最新”标记
+- 客户端类型改为按 MAC 回查设备档案，修复 Venn 详情与客户端表显示“未知”的问题
+- 人工标记优先：`device_type_source=manual` 的 AP 不被本地规则覆盖
+
+### v0.6.7 (2026-12-08)
+- 总览Venn：只有热点/AP 是肚子；未归属客户端改为底部竖向平铺，不再放进灰色肚子；Probe 目标线直线避让
+- 总览Venn：点击热点肚子打开热点详情（热点为中心 Venn + 当前客户端），点击设备打开设备档案
+- 扫描：每次扫描生成唯一 scan_id；持续扫描期间每 15 秒原子覆盖写 live 快照
+- 扫描：停止时写最终文件并删除 live 快照；中断后 live 文件会以“中断·可加载”出现在历史
+- 扫描：历史显示开始/结束时间、scan_id、状态；详情展开时轮询不再重建表格导致跳走
+
+### v0.6.6 (2026-12-08)
+- 资源库新增独立“总览Venn”视图：按热点名分肚子，全部设备只出现一次
+- 当前关联设备放进对应热点肚子；历史关联用蓝色虚线、Probe 用黄色点线连到目标热点
+- 未被任何热点记录的 Probe SSID 进入“Probe 目标（未发现 AP）”区域
+- D 仅监测设备集中在最外层灰区，不归属单个热点
+
+### v0.6.5 (2026-12-08)
+- 资源库“热点为中心”拓扑改为 Venn 关系图：A 当前关联、B 曾关联、C 探测过该 SSID
+- 明确 A ⊆ B；C 与 A、B 可重叠；D 仅表示 monitor 看到设备但无关联/Probe 证据，不归属单个 AP
+- 每个热点显示 A、B−A、C−B、A∩C、B−A∩C 计数，不再把三类关系当成互斥分类
 
 ### v0.6.4 (2026-12-08)
 - 新增本地设备类型推断：厂商 + Probe SSID + 随机 MAC + 流量行为

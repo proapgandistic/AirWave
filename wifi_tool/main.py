@@ -17,6 +17,7 @@ import json
 import os
 import re
 import select
+import uuid
 from pathlib import Path
 from fastapi import FastAPI, UploadFile, File
 from fastapi.responses import HTMLResponse, FileResponse
@@ -269,6 +270,83 @@ def _classify_device(d: dict) -> dict:
     return result("unknown", "未知", 0.0, "")
 
 
+def _classify_ap(rec: dict) -> dict:
+    """热点/AP 角色推断：只到“运营商光猫/消费路由器/IoT 热点”这一层，不猜型号。"""
+    essid = str(rec.get("essid") or "").strip()
+    vendor = str(rec.get("vendor") or "").strip()
+    essid_l = essid.lower()
+    vendor_l = vendor.lower()
+    evidence = []
+
+    def result(kind, label, confidence, reason):
+        if reason:
+            evidence.append(reason)
+        return {
+            "device_type": kind,
+            "device_type_label": label,
+            "device_type_confidence": round(float(confidence), 2),
+            "device_type_evidence": evidence[:4],
+            "device_type_source": "local_rule",
+        }
+
+    # 1) IoT 设备自己发出的软 AP：SSID 特征比厂商更可靠
+    if any(t in essid_l for t in ("yeelink", "yeelight", "miiot", "miio", "tuya", "smartlife",
+                                  "ewelink", "sonoff", "tasmota", "espressif", "esp32", "esp8266")):
+        if any(t in essid_l for t in ("light", "ceiling", "bulb", "lamp")):
+            return result("iot_light_ap", "IoT 设备热点（灯具）", 0.90, "SSID 含 Yeelight/灯具特征")
+        return result("iot_ap", "IoT 设备热点", 0.82, "SSID 含 IoT 设备特征")
+    if "direct-" in essid_l:
+        return result("direct_ap", "设备直连热点（打印/投屏/相机）", 0.75, "SSID 为 DIRECT- 直连热点")
+
+    # 2) 运营商光猫/家庭网关：SSID 前缀 + 运营商常用设备厂商
+    operator_ssid_tokens = ("cmcc-", "cmcc_", "chinanet", "chinatelecom", "china telecom", "中国电信",
+                            "cu_", "cu-", "china unicom", "中国联通", "unicom", "ct_", "ct-", "cmnet")
+    operator_vendor_tokens = ("zte", "huawei", "fiberhome", "nokia", "alcatel", "raisecom")
+    if any(t in essid_l for t in operator_ssid_tokens):
+        if any(t in vendor_l for t in operator_vendor_tokens):
+            return result("operator_ont", "运营商光猫/家庭网关", 0.90,
+                          "SSID 含运营商前缀；厂商 " + (vendor or "—"))
+        return result("operator_ap", "运营商热点/网关", 0.72, "SSID 含运营商前缀")
+
+    # 3) 手机/随身 WiFi 热点
+    if any(t in essid_l for t in ("iphone", "ipad", "androidap", "mifi", "mobile hotspot",
+                                  "hotspot", "便携", "随身")):
+        return result("mobile_hotspot", "手机/随身 WiFi 热点", 0.80, "SSID 含手机/随身热点特征")
+
+    # 4) 消费级/企业 AP 厂商（SSID 与厂商都看，避免厂商字段为空时漏判）
+    if "huawei-" in essid_l:
+        return result("huawei_router", "华为路由器/AP（推断）", 0.75, "SSID 含 HUAWEI 前缀")
+    if any(t in essid_l for t in ("tp-link", "tplink", "netgear", "tenda", "mercury",
+                                  "d-link", "dlink", "h3c", "ruijie", "mikrotik")):
+        return result("router_ap", "路由器/AP（推断）", 0.72, "SSID 含路由器厂商前缀")
+    if any(t in vendor_l for t in ("xiaomi", "redmi")):
+        return result("xiaomi_router", "小米路由器/AP（推断）", 0.75, "厂商为小米/红米")
+    if any(t in vendor_l for t in ("tp-link", "tplink", "netgear", "asus", "d-link", "dlink",
+                                    "tenda", "mercury", "h3c", "ruijie", "ubiquiti", "aruba",
+                                    "ruckus", "cisco", "mikrotik")):
+        return result("router_ap", "路由器/AP（推断）", 0.70, "厂商为网络设备厂商")
+
+    # 5) 隐藏 SSID / 厂商特征兜底
+    if not essid:
+        if "apple" in vendor_l:
+            return result("apple_hidden_ap", "Apple 隐藏热点（推断）", 0.55, "隐藏 SSID；厂商为 Apple")
+        if any(t in vendor_l for t in ("bouffalo", "espressif", "tuya")):
+            return result("iot_hidden_ap", "IoT 设备隐藏热点（推断）", 0.60, "隐藏 SSID；厂商为 IoT 芯片厂")
+        return result("hidden_ap", "隐藏 SSID AP", 0.50, "未广播 SSID")
+
+    return result("unknown_ap", "未知 AP", 0.0, "")
+
+
+def _apply_ap_type(rec: dict, now_str: str = ""):
+    """写入热点角色推断；人工标记优先，不被规则覆盖。"""
+    if not isinstance(rec, dict):
+        return
+    if str(rec.get("device_type_source") or "") == "manual":
+        return
+    rec.update(_classify_ap(rec))
+    rec["device_type_updated_at"] = now_str or rec.get("updated_at") or ""
+
+
 def _apply_device_type(d: dict, now_str: str = ""):
     """写入设备类型推断；人工标记优先，不被规则覆盖。"""
     if not isinstance(d, dict):
@@ -461,6 +539,7 @@ def record_scan_to_library(aps: list, started_at: float, duration: int, stations
             rec["best_rssi"] = max(int(rec.get("best_rssi") or -999), rssi)
             rec["first_seen"] = rec.get("first_seen") or started_str
             rec["last_seen"] = now_str
+            _apply_ap_type(rec, now_str)
             rec["scan_count"] = int(rec.get("scan_count", 0)) + 1
             rec["total_scan_seconds"] = int(rec.get("total_scan_seconds", 0)) + max(1, int(duration))
             cl_macs = []
@@ -1124,6 +1203,45 @@ def stop_background_scan(wait_timeout: float = 5.0):
             scan_state["status"] = "stopped"
 
 
+def new_scan_id() -> str:
+    return time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
+
+
+def _scan_file_paths(scan_id: str):
+    return (SCANS_DIR / f"scan_{scan_id}.live.json", SCANS_DIR / f"scan_{scan_id}.json")
+
+
+def write_scan_snapshot(path: Path, scan_id: str, status: str, started_at: float,
+                        aps: list, unassociated: list, station_count: int,
+                        continuous: bool, ended_at: float = None,
+                        error: str = ""):
+    """原子写入扫描快照。自动保存和最终保存共用同一份结构。"""
+    now = time.time()
+    started_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(started_at))
+    ended_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ended_at)) if ended_at else ""
+    payload = {
+        "scan_id": scan_id,
+        "status": status,
+        "continuous": bool(continuous),
+        "timestamp": ended_str or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+        "started_at": started_str,
+        "ended_at": ended_str,
+        "last_saved_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)),
+        "duration": max(0, int(now - started_at)),
+        "ap_count": len(aps),
+        "station_count": int(station_count or 0),
+        "aps": aps,
+        "unassociated": unassociated,
+    }
+    if error:
+        payload["error"] = error
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, path)
+
+
 def local_wifi_macs(exclude_prefix: str = ""):
     """本机自己的 WiFi MAC（含上网用的 wlan0），攻击时排除，避免把自己踢下线。"""
     macs = set()
@@ -1144,25 +1262,46 @@ def local_wifi_macs(exclude_prefix: str = ""):
     return macs
 
 
-def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None, seed_unassoc=None):
+def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None, seed_unassoc=None,
+             scan_id: str = None):
     global scan_state, scan_stop_flag
     scan_stop_flag = False
     _wps_cache.clear()
     seed = [dict(a) for a in (seed_aps or []) if isinstance(a, dict) and a.get("bssid")]
     seed_un = [dict(s) for s in (seed_unassoc or []) if isinstance(s, dict) and s.get("mac")]
+    scan_id = scan_id or new_scan_id()
+    start_time = time.time()
+    live_file, final_file = _scan_file_paths(scan_id)
     with state_lock:
         scan_state = {"status": "scanning", "aps": seed, "unassociated": seed_un,
-                      "started_at": time.time(), "duration": duration, "source": "live", "continuous": continuous}
-    start_time = scan_state["started_at"]
+                      "started_at": start_time, "duration": duration, "source": "live",
+                      "continuous": continuous, "scan_id": scan_id,
+                      "scan_file": final_file.name, "live_file": live_file.name,
+                      "last_autosave_at": ""}
+    # 先落一个 0 秒快照：即使进程随后被 kill，也能从历史里找回这次扫描
+    try:
+        write_scan_snapshot(live_file, scan_id, "running", start_time, seed, seed_un,
+                            len(seed) + len(seed_un), continuous)
+    except Exception:
+        pass
+    last_autosave = [time.time()]
 
     try:
         # 攻击进行中不允许同时扫描：同一块 monitor 上两个 airodump 会互相抢频道
         with state_lock:
             _st = attack_state.get("status", "")
             if _st in ACTIVE_ATTACK_STATES or _st.startswith("deauth_round_"):
+                msg = "攻击进行中，请等攻击结束后再扫描（同一网卡不能同时抓包）"
                 scan_state = {"status": "error", "aps": [], "unassociated": [],
-                              "error": "攻击进行中，请等攻击结束后再扫描（同一网卡不能同时抓包）",
-                              "started_at": start_time, "duration": 0}
+                              "error": msg, "started_at": start_time, "duration": 0,
+                              "scan_id": scan_id, "scan_file": final_file.name,
+                              "continuous": continuous}
+                try:
+                    write_scan_snapshot(live_file, scan_id, "error", start_time, seed, seed_un,
+                                        len(seed) + len(seed_un), continuous,
+                                        ended_at=time.time(), error=msg)
+                except Exception:
+                    pass
                 return
         subprocess.run(["sudo", "pkill", "-f", "airodump-ng"], capture_output=True)
         time.sleep(2)
@@ -1174,10 +1313,18 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None, seed_u
         config = load_config()
         mon = ensure_monitor(config)
         if not os.path.exists(f"/sys/class/net/{mon}"):
+            msg = f"monitor 接口 {mon} 不存在，请先用启动向导创建"
             with state_lock:
                 scan_state = {"status": "error", "aps": [], "unassociated": [],
-                              "error": f"monitor 接口 {mon} 不存在，请先用启动向导创建",
-                              "started_at": start_time, "duration": 0}
+                              "error": msg, "started_at": start_time, "duration": 0,
+                              "scan_id": scan_id, "scan_file": final_file.name,
+                              "continuous": continuous}
+            try:
+                write_scan_snapshot(live_file, scan_id, "error", start_time, seed, seed_un,
+                                    len(seed) + len(seed_un), continuous,
+                                    ended_at=time.time(), error=msg)
+            except Exception:
+                pass
             return
 
         # 分两遍扫：先 2.4G 再 5G。单遍 ab 全频跳频道时每个信道只停留零点几秒，
@@ -1256,6 +1403,18 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None, seed_u
                 scan_state["unassociated"] = unassoc
                 scan_state["station_count"] = len(st_acc)
                 scan_state["elapsed"] = int(elapsed)
+            # 每 15 秒覆盖写同一个 live 文件；点停止时再写最终文件，中途被 kill 也不丢已扫结果
+            now_ts = time.time()
+            if now_ts - last_autosave[0] >= 15:
+                saved_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now_ts))
+                try:
+                    write_scan_snapshot(live_file, scan_id, "running", start_time, aps_list, unassoc,
+                                        len(st_acc), continuous)
+                    with state_lock:
+                        scan_state["last_autosave_at"] = saved_at
+                    last_autosave[0] = now_ts
+                except Exception:
+                    pass
 
         band_seq = itertools.cycle(bands) if continuous else bands
         for band, secs, prefix in band_seq:
@@ -1298,40 +1457,48 @@ def run_scan(duration: int = 20, continuous: bool = False, seed_aps=None, seed_u
 
         aps.sort(key=lambda x: (x["client_count"] > 0, x["power"]), reverse=True)
 
-        # 保存扫描结果到历史记录（用开始时间做文件名，记录开始/结束时间和真实时长）
-        actual_duration = int(time.time() - start_time)
+        # 保存扫描结果到历史记录（文件名带唯一 scan_id，记录开始/结束时间和真实时长）
+        ended_at = time.time()
+        actual_duration = int(ended_at - start_time)
         # 写入永久 WiFi 资源库（每次扫描一条记录，累计客户端与 Probe 历史）
         try:
             record_scan_to_library(aps, start_time, actual_duration, stations=stations)
         except Exception:
             pass
-        started_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(start_time))
-        ended_str = time.strftime("%Y-%m-%d %H:%M:%S")
-        scan_ts = time.strftime("%Y%m%d_%H%M%S", time.localtime(start_time))
-        scan_file = SCANS_DIR / f"scan_{scan_ts}.json"
-        scan_record = {
-            "timestamp": ended_str,
-            "started_at": started_str,
-            "ended_at": ended_str,
-            "duration": actual_duration,
-            "ap_count": len(aps),
-            "aps": aps,
-            "unassociated": unassoc,
-        }
+        ended_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ended_at))
         try:
-            with open(scan_file, "w", encoding="utf-8") as f:
-                json.dump(scan_record, f, ensure_ascii=False, indent=2)
+            write_scan_snapshot(final_file, scan_id, "finished", start_time, aps, unassoc,
+                                len(stations), continuous, ended_at=ended_at)
+            # 最终文件写成功后才删除 live 文件，避免自动保存数据丢失
+            if live_file.exists():
+                live_file.unlink()
         except Exception:
             pass
 
         with state_lock:
             scan_state = {"status": "done", "aps": aps, "unassociated": unassoc,
                           "started_at": start_time, "duration": actual_duration,
-                          "source": "live", "scan_file": scan_file.name}
+                          "source": "live", "scan_file": final_file.name,
+                          "scan_id": scan_id, "ended_at": ended_str,
+                          "last_autosave_at": ended_str, "continuous": continuous}
     except Exception as e:
+        ended_at = time.time()
+        try:
+            aps_err = list(locals().get("aps_acc", {}).values())
+            stations_err = list(locals().get("st_acc", {}).values())
+            unassoc_err = [
+                s for s in stations_err
+                if not str(s.get("bssid") or "").strip()
+                or str(s.get("bssid") or "").strip().lower() in ("(not associated)", "not associated")
+            ]
+            write_scan_snapshot(final_file, scan_id, "error", start_time, aps_err, unassoc_err,
+                                len(stations_err), continuous, ended_at=ended_at, error=str(e))
+        except Exception:
+            pass
         with state_lock:
             scan_state = {"status": "error", "aps": [], "unassociated": [], "error": str(e),
-                          "started_at": start_time, "duration": int(time.time() - start_time)}
+                          "started_at": start_time, "duration": int(ended_at - start_time),
+                          "scan_id": scan_id, "scan_file": final_file.name, "continuous": continuous}
 
 
 # ============================================================
@@ -2236,13 +2403,15 @@ async def start_scan(req: Optional[ScanStartModel] = None):
     with state_lock:
         prev_aps = list(scan_state.get("aps") or []) if continuous else []
         prev_unassoc = list(scan_state.get("unassociated") or []) if continuous else []
+    scan_id = new_scan_id()
     t = threading.Thread(target=run_scan,
                          args=(dur, continuous,
                                prev_aps if prev_aps else None,
-                               prev_unassoc if prev_unassoc else None),
+                               prev_unassoc if prev_unassoc else None,
+                               scan_id),
                          daemon=True)
     t.start()
-    return {"ok": True}
+    return {"ok": True, "scan_id": scan_id}
 
 
 @app.post("/api/scan/stop")
@@ -2273,6 +2442,7 @@ async def library_search(q: str = ""):
             rec["frequency"] = channel_to_frequency(rec.get("channel", ""))
         if not rec.get("auth_mode"):
             rec["auth_mode"] = build_auth_mode(rec.get("privacy", ""), rec.get("cipher", ""), rec.get("authentication", ""))
+        _apply_ap_type(rec, rec.get("updated_at") or "")
         scans = rec.get("scans") or []
         # 旧版/外部导入记录可能只有 scans，没有聚合字段，这里回退计算
         if not rec.get("first_seen") and scans:
@@ -2425,15 +2595,30 @@ async def scan_status():
 
 @app.get("/api/scans")
 async def list_scans():
-    """列出历史扫描记录"""
+    """列出历史扫描记录；未完成的 live 快照也列出来，避免中断后丢数据。"""
     scans = []
+    with state_lock:
+        active_scan_id = scan_state.get("scan_id")
+        active_status = scan_state.get("status")
     for f in sorted(SCANS_DIR.glob("scan_*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
         try:
             with open(f, "r", encoding="utf-8") as fh:
                 data = json.load(fh)
+            is_live = f.name.endswith(".live.json")
+            if is_live and f.with_name(f.name.replace(".live.json", ".json")).exists():
+                continue  # 最终文件已写成，live 是残留，不要重复列一条
+            status = str(data.get("status") or ("finished" if not is_live else "interrupted"))
+            if is_live:
+                status = "running" if (data.get("scan_id") == active_scan_id and active_status == "scanning") else "interrupted"
             scans.append({
                 "filename": f.name,
+                "scan_id": data.get("scan_id") or f.name.replace("scan_", "").replace(".live.json", "").replace(".json", ""),
+                "status": status,
+                "live": is_live,
                 "timestamp": data.get("timestamp", ""),
+                "started_at": data.get("started_at", ""),
+                "ended_at": data.get("ended_at", ""),
+                "last_saved_at": data.get("last_saved_at", ""),
                 "duration": data.get("duration", 0),
                 "ap_count": data.get("ap_count", 0),
                 "size_kb": round(f.stat().st_size / 1024, 1),
@@ -2464,6 +2649,9 @@ async def load_scan(filename: str):
                 "source": "loaded",
                 "loaded_timestamp": data.get("timestamp", ""),
                 "scan_file": safe_name,
+                "scan_id": data.get("scan_id", ""),
+                "ended_at": data.get("ended_at", ""),
+                "last_autosave_at": data.get("last_saved_at", ""),
             }
         return {"ok": True, "ap_count": len(data.get("aps", [])),
                 "unassociated_count": len(data.get("unassociated", []))}
@@ -2607,7 +2795,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.6.4</title>
+<title>AirWave v0.6.7</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -3056,7 +3244,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.6.4</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.6.7</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -3290,6 +3478,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
         <span style="font-size:11px;color:var(--text3);">视图</span>
         <button id="lib-view-cards" class="btn btn-sm btn-primary" onclick="setLibView('cards')">热点视图</button>
         <button id="lib-view-topo" class="btn btn-sm btn-ghost" onclick="setLibView('topology')">设备拓扑</button>
+        <button id="lib-view-overview" class="btn btn-sm btn-ghost" onclick="setLibView('overview')">总览Venn</button>
         <span style="margin-left:auto;font-size:11px;color:var(--text3);">信号
           <span style="color:#22c55e;">● 强 ≥-55</span>
           <span style="color:#eab308;margin-left:6px;">● 普通 -55~-70</span>
@@ -3459,7 +3648,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.6.4</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.6.7</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -3487,7 +3676,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
   </div>
 </div>
 
-<div class="footer">AirWave v0.6.4 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.6.7 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -3512,8 +3701,14 @@ function switchTab(name) {
 
 // ---- 扫描 ----
 let isScanning = false;
+let scanContinuous = false;
+let scanStopping = false;
 
 async function toggleScan() {
+  if (scanStopping) {
+    toast('上一次扫描正在做最终保存，请稍等', 'warn');
+    return;
+  }
   if (isScanning) {
     await stopScan();
   } else {
@@ -3522,29 +3717,61 @@ async function toggleScan() {
 }
 
 async function continueScan() {
+  // 已经在持续扫描时，点“继续扫描”不应该重启一轮把列表重建
+  if (isScanning && scanContinuous) {
+    document.getElementById('scan-info').textContent = '持续扫描已经在运行，点“停止扫描”才会结束并做最终保存';
+    return;
+  }
+
+  // 上一次刚点过停止，等最终保存落盘后再开新的一轮，避免两个 airodump 抢网卡
+  if (scanStopping) {
+    document.getElementById('scan-info').textContent = '等待上一次扫描做最终保存...';
+    for (let i = 0; i < 30; i++) {
+      await new Promise(r => setTimeout(r, 1000));
+      try {
+        const d = await (await fetch('/api/scan/status', {cache: 'no-store'})).json();
+        if (d.status !== 'scanning' && d.status !== 'stopped') {
+          scanStopping = false;
+          scanStartedAtFloor = d.started_at_ts || 0;
+          break;
+        }
+      } catch (e) {}
+    }
+    if (scanStopping) {
+      toast('上一次扫描仍在收尾，请稍后再继续', 'warn');
+      return;
+    }
+  }
+
   if (isScanning) {
     await stopScan();
     // 等上一轮真正退出，避免两个 airodump 抢同一块网卡
-    for (let i = 0; i < 20; i++) {
-      await new Promise(r => setTimeout(r, 300));
+    for (let i = 0; i < 30; i++) {
+      await new Promise(r => setTimeout(r, 1000));
       const d = await (await fetch('/api/scan/status', {cache: 'no-store'})).json();
-      if (d.status !== 'scanning') break;
+      if (d.status !== 'scanning' && d.status !== 'stopped') {
+        scanStartedAtFloor = d.started_at_ts || 0;
+        break;
+      }
     }
+    scanStopping = false;
   }
   await startScan(true);
 }
 
 async function startScan(continuous) {
   isScanning = true;
+  scanStopping = false;
+  scanContinuous = continuous;
   const btn = document.getElementById('scan-btn');
   const cont = document.getElementById('scan-cont-btn');
   btn.disabled = false;
   btn.textContent = '停止扫描';
   btn.className = 'btn btn-danger';
   cont.disabled = true;
-  document.getElementById('scan-info').textContent = continuous ? '持续扫描中（不停），点「停止扫描」结束并入库' : '扫描一次，完成后自动写入资源库';
+  document.getElementById('scan-info').textContent = continuous ? '持续扫描中（不停），每 15 秒自动保存；点「停止扫描」做最终保存' : '扫描一次，完成后自动写入资源库';
   document.getElementById('scan-status').className = 'status-box status-running';
-  document.getElementById('scan-status').innerHTML = '<span class="spinner"></span> ' + (continuous ? '正在继续扫描（保留已有结果）...' : '正在扫描周围 WiFi...');
+  document.getElementById('scan-status').innerHTML = '<span class="spinner"></span> ' + (continuous ? '正在继续扫描（保留已有结果，每 15 秒自动保存）...' : '正在扫描周围 WiFi...');
   if (!continuous) {
     document.getElementById('ap-list').innerHTML = '';
     document.getElementById('unassoc-list').innerHTML = '<div class="empty-state" style="padding:24px;"><div>正在扫描...</div></div>';
@@ -3555,11 +3782,15 @@ async function startScan(continuous) {
     const prev = await (await fetch('/api/scan/status', {cache: 'no-store'})).json();
     scanStartedAtFloor = prev.started_at || 0;
   } catch (e) { scanStartedAtFloor = 0; }
-  await fetch('/api/scan/start', {
+  const resp = await fetch('/api/scan/start', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({continuous: continuous ? true : false, duration: continuous ? 0 : dur})
   });
+  const startData = await resp.json().catch(() => ({}));
+  if (startData.scan_id) {
+    document.getElementById('scan-status').innerHTML = '<span class="spinner"></span> 扫描 #' + startData.scan_id + ' 已启动，每 15 秒自动保存...';
+  }
   if (scanPoller) clearInterval(scanPoller);
   scanPoller = setInterval(pollScan, 1000);
 }
@@ -3567,13 +3798,15 @@ async function startScan(continuous) {
 async function stopScan() {
   await fetch('/api/scan/stop', {method: 'POST'});
   isScanning = false;
+  scanContinuous = false;
+  scanStopping = true;
   const btn = document.getElementById('scan-btn');
   const cont = document.getElementById('scan-cont-btn');
   btn.disabled = false;
   btn.textContent = '扫描一次（45 秒）';
   btn.className = 'btn btn-primary';
   cont.disabled = false;
-  document.getElementById('scan-info').textContent = '已停止，结果已写入资源库';
+  document.getElementById('scan-info').textContent = '已停止，正在做最终保存并写入资源库...';
 }
 
 function toggleScanHistory() {
@@ -3595,16 +3828,23 @@ async function loadScanHistory() {
     }
     let html = '';
     list.forEach(s => {
-      const timeInfo = s.started_at ? s.started_at + ' ~ ' + (s.ended_at || '') : s.timestamp;
-      html += '<div style="display:flex;align-items:center;justify-content:space-between;padding:10px 14px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;">'
-        + '<div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap;">'
-        + '<span style="font-family:monospace;font-size:12px;color:var(--text);">' + timeInfo + '</span>'
+      const timeInfo = s.started_at ? s.started_at + ' ~ ' + (s.ended_at || '未结束') : s.timestamp;
+      const idText = s.scan_id || '';
+      let statusBadge = '<span class="badge" style="background:rgba(34,197,94,0.15);color:#4ade80;">已完成</span>';
+      if (s.status === 'running') statusBadge = '<span class="badge" style="background:rgba(234,179,8,0.18);color:#facc15;">运行中</span>';
+      else if (s.status === 'interrupted') statusBadge = '<span class="badge" style="background:rgba(239,68,68,0.16);color:#f87171;">中断 · 可加载</span>';
+      else if (s.status === 'error') statusBadge = '<span class="badge" style="background:rgba(239,68,68,0.16);color:#f87171;">出错</span>';
+      html += '<div style="display:flex;align-items:center;justify-content:space-between;padding:10px 14px;background:var(--bg2);border:1px solid var(--border);border-radius:8px;margin-bottom:8px;">'
+        + '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">'
+        + '<span style="font-family:monospace;font-size:12px;color:var(--text);">' + esc(timeInfo) + '</span>'
         + '<span class="badge badge-blue">' + s.ap_count + ' AP</span>'
-        + '<span class="badge" style="background:rgba(34,197,94,0.15);color:#4ade80;font-size:10px;">' + s.duration + ' 秒</span>'
+        + '<span class="badge" style="background:rgba(34,197,94,0.15);color:#4ade80;font-size:10px;">' + (s.duration || 0) + ' 秒</span>'
+        + statusBadge
+        + (idText ? '<span style="font-family:monospace;font-size:10px;color:var(--text3);">#' + esc(idText) + '</span>' : '')
         + '<span style="color:var(--text3);font-size:11px;">' + s.size_kb + 'KB</span>'
         + '</div>'
         + '<div style="display:flex;gap:8px;">'
-        + '<button class="btn btn-sm btn-primary" onclick="loadScan(\'' + s.filename + '\')">加载</button>'
+        + (s.status === 'running' ? '<button class="btn btn-sm btn-ghost" disabled>运行中</button>' : '<button class="btn btn-sm btn-primary" onclick="loadScan(\'' + s.filename + '\')">加载</button>')
         + '<button class="btn btn-sm btn-ghost" onclick="deleteScan(\'' + s.filename + '\')" style="color:var(--red)">删除</button>'
         + '</div></div>';
     });
@@ -3618,7 +3858,9 @@ async function loadScan(filename) {
   const r = await fetch('/api/scans/' + encodeURIComponent(filename));
   const data = await r.json();
   if (data.ok) {
-    pollScan();
+    scanStartedAtFloor = 0;
+    scanStopping = false;
+    await pollScan();
     document.getElementById('scan-history').style.display = 'none';
   } else {
     alert('加载失败: ' + (data.error || ''));
@@ -3639,12 +3881,17 @@ async function pollScan() {
   if (data.status === 'scanning') {
     const elapsed = Math.floor((Date.now()/1000) - (data.started_at || Date.now()/1000));
     const apCount = data.aps ? data.aps.length : 0;
-    document.getElementById('scan-info').textContent = '已扫描 ' + elapsed + ' 秒 / 发现 ' + apCount + ' 个 AP' + (data.continuous ? ' · 持续模式（点停止结束并入库）' : '（实时刷新）');
-    if (data.aps && data.aps.length) renderAPs(data.aps);
+    const sid = data.scan_id ? ' · #' + data.scan_id : '';
+    const saved = data.last_autosave_at ? ' · 自动保存 ' + data.last_autosave_at : '';
+    document.getElementById('scan-info').textContent = '已扫描 ' + elapsed + ' 秒 / 发现 ' + apCount + ' 个 AP' + sid + saved + (data.continuous ? ' · 持续模式（每 15 秒覆盖保存，点停止做最终保存）' : '（实时刷新）');
+    // 详情展开时不要重建整张表，否则轮询会把它关掉/跳走
+    if (data.aps && data.aps.length && !openDetailBssid) renderAPs(data.aps);
     renderUnassociated(data.unassociated || []);
   } else if (data.status === 'done') {
     clearInterval(scanPoller);
     isScanning = false;
+    scanContinuous = false;
+    scanStopping = false;
     const btn = document.getElementById('scan-btn');
     btn.disabled = false;
     btn.textContent = '扫描一次（45 秒）';
@@ -3658,13 +3905,15 @@ async function pollScan() {
       document.getElementById('scan-status').innerHTML = '已加载历史扫描结果（' + (data.loaded_timestamp || '') + '），共 ' + data.aps.length + ' 个 AP';
     } else {
       document.getElementById('scan-status').className = 'status-box status-success';
-      document.getElementById('scan-status').innerHTML = '扫描完成，共发现 ' + data.aps.length + ' 个 AP，已写入资源库';
+      document.getElementById('scan-status').innerHTML = '扫描完成 #' + (data.scan_id || '') + '，共发现 ' + data.aps.length + ' 个 AP，已写入资源库并做最终保存';
     }
     document.getElementById('scan-info').textContent = '';
     loadScanHistory();
   } else if (data.status === 'error') {
     clearInterval(scanPoller);
     isScanning = false;
+    scanContinuous = false;
+    scanStopping = false;
     const btn = document.getElementById('scan-btn');
     btn.disabled = false;
     btn.textContent = '扫描一次（45 秒）';
@@ -3672,8 +3921,9 @@ async function pollScan() {
     const cont = document.getElementById('scan-cont-btn');
     if (cont) cont.disabled = false;
     document.getElementById('scan-status').className = 'status-box status-failed';
-    document.getElementById('scan-status').textContent = '扫描失败: ' + (data.error || '');
+    document.getElementById('scan-status').textContent = '扫描失败 #' + (data.scan_id || '') + ': ' + (data.error || '');
     renderUnassociated([]);
+    loadScanHistory();
   }
 }
 
@@ -3799,6 +4049,11 @@ function setLibDeviceFilter(filter) {
 }
 
 function deviceTypeBadge(d) {
+  // AP 的客户端表可能只带 MAC，没有类型字段；回查设备档案，避免显示成“未知”
+  if (d && d.mac && !d.device_type_label) {
+    const found = (libDevices || []).find(x => String(x.mac || '').toLowerCase() === String(d.mac).toLowerCase());
+    if (found) d = found;
+  }
   const label = (d && d.device_type_label) || '未知';
   const conf = Number((d && d.device_type_confidence) || 0);
   const pct = Math.round(conf * 100);
@@ -3872,6 +4127,8 @@ function openDeviceDetail(mac) {
   const body = document.getElementById('device-modal-body');
   const sub = document.getElementById('device-modal-sub');
   if (!m || !body) return;
+  const title = m.querySelector('.modal-title');
+  if (title) title.textContent = '设备档案';
   m.classList.add('open');
   body.innerHTML = '<div style="color:var(--text2);padding:18px;">读取设备档案...</div>';
   fetch('/api/device?mac=' + encodeURIComponent(mac), {cache: 'no-store'})
@@ -3975,10 +4232,17 @@ document.addEventListener('keydown', function(e) {
 function renderLibrary() {
   const cardsBtn = document.getElementById('lib-view-cards');
   const topoBtn = document.getElementById('lib-view-topo');
+  const overviewBtn = document.getElementById('lib-view-overview');
   cardsBtn.className = 'btn btn-sm ' + (libView === 'cards' ? 'btn-primary' : 'btn-ghost');
   topoBtn.className = 'btn btn-sm ' + (libView === 'topology' ? 'btn-primary' : 'btn-ghost');
+  overviewBtn.className = 'btn btn-sm ' + (libView === 'overview' ? 'btn-primary' : 'btn-ghost');
   const modebar = document.getElementById('topo-modebar');
   modebar.style.display = libView === 'topology' ? 'flex' : 'none';
+  if (libView === 'overview') {
+    document.getElementById('lib-sortbar').style.display = 'none';
+    renderOverviewMap();
+    return;
+  }
   if (libView === 'topology') {
     document.getElementById('lib-sortbar').style.display = 'none';
     renderTopology();
@@ -4014,6 +4278,7 @@ function renderLibrary() {
       + '<span class="badge badge-blue">CH ' + esc(it.channel || '?') + '</span>'
       + '<span class="badge">' + (it.frequency || 0) + ' MHz</span>'
       + '<span class="badge">' + esc(it.auth_mode || '—') + '</span>'
+      + deviceTypeBadge(it)
       + '<span class="badge" style="background:rgba(34,197,94,0.15);color:#4ade80;">扫描 ' + (it.scan_count || 0) + ' 次 / ' + fmtDur(it.total_scan_seconds) + '</span>'
       + '<span class="badge" style="background:rgba(59,130,246,0.15);color:#93c5fd;">用户 ' + clients.length + '</span>'
       + '</div>'
@@ -4121,69 +4386,93 @@ function rssiBg(v) {
   return 'rgba(107,114,128,0.18)';
 }
 
-function apTopologySvg(ap) {
-  const all = Object.values(ap.clients || {}).sort((a, b) => {
-    const va = a.last_rssi === null || a.last_rssi === undefined ? -999 : a.last_rssi;
-    const vb = b.last_rssi === null || b.last_rssi === undefined ? -999 : b.last_rssi;
-    return vb - va;
+function apRelationSets(ap) {
+  const bssid = String(ap.bssid || '').toLowerCase();
+  const essid = String(ap.essid || '').trim();
+  const clients = ap.clients || {};
+  const ever = new Set();
+  Object.keys(clients).forEach(m => ever.add(String(m).toLowerCase()));
+  const current = new Set();
+  const probe = new Set();
+  (libDevices || []).forEach(dev => {
+    const mac = String(dev.mac || '').toLowerCase();
+    if (!mac) return;
+    if (String(dev.association || 'none') === 'associated' &&
+        String(dev.current_bssid || '').toLowerCase() === bssid) current.add(mac);
+    if (String(dev.last_bssid || '').toLowerCase() === bssid) ever.add(mac);
+    if (essid) {
+      const plist = Array.isArray(dev.probed_essids) ? dev.probed_essids : [];
+      if (plist.some(x => String(x).toLowerCase() === essid.toLowerCase())) probe.add(mac);
+    }
   });
-  const shown = all.slice(0, 12);
-  const cols = shown.length > 6 ? 2 : 1;
-  const perCol = Math.ceil(shown.length / cols) || 1;
-  const rowH = 44;
-  const h = 104 + perCol * rowH;
-  const apX = 340;
-  const apBottom = 70;
-  const xs = cols === 2 ? [170, 510] : [340];
-  let s = '<svg viewBox="0 0 680 ' + h + '" style="width:100%;max-width:700px;height:auto;display:block;margin-top:8px;">';
-  // 中心热点节点，边框和底色按信号强度着色
-  const apRssi = ap.best_rssi !== null && ap.best_rssi !== undefined ? ap.best_rssi : (ap.last_rssi !== null && ap.last_rssi !== undefined ? ap.last_rssi : ap.power);
-  s += '<rect x="' + (apX - 120) + '" y="10" width="240" height="60" rx="9" fill="' + rssiBg(apRssi) + '" stroke="' + rssiTone(apRssi) + '"/>';
-  s += '<text x="' + (apX - 110) + '" y="30" font-size="12" fill="#e2e8f0">' + esc((ap.essid || '(隐藏 SSID)').slice(0, 26)) + '</text>';
-  s += '<text x="' + (apX - 110) + '" y="46" font-size="10" fill="#93c5fd" font-family="monospace">' + esc(ap.bssid) + '</text>';
-  s += '<text x="' + (apX - 110) + '" y="61" font-size="10" fill="#94a3b8">CH' + esc(ap.channel || '?') + ' · ' + esc(ap.auth_mode || '—') + ' · ' + all.length + ' 客户端</text>';
-  if (!shown.length) {
-    s += '<text x="340" y="92" text-anchor="middle" font-size="11" fill="#64748b">本次记录中没有捕获到客户端</text>';
-    s += '</svg>';
-    return s;
+  current.forEach(m => ever.add(m));
+  const a = [...current];
+  const bOnly = [...ever].filter(m => !current.has(m));
+  const cOnly = [...probe].filter(m => !ever.has(m));
+  const aC = a.filter(m => probe.has(m));
+  const bC = bOnly.filter(m => probe.has(m));
+  let d = 0;
+  (libDevices || []).forEach(dev => {
+    const assoc = String(dev.association || 'none');
+    const plist = Array.isArray(dev.probed_essids) ? dev.probed_essids : [];
+    if (assoc !== 'associated' && !plist.length) d += 1;
+  });
+  return {a: a.length, b: ever.size, bOnly: bOnly.length, c: probe.size, cOnly: cOnly.length,
+          aC: aC.length, bC: bC.length, d: d, hidden: !essid};
+}
+
+function apTopologySvg(ap, relation) {
+  const r = relation || apRelationSets(ap);
+  let s = '<svg viewBox="0 0 680 282" style="width:100%;max-width:700px;height:auto;display:block;margin-top:8px;">';
+  // B：曾经关联过这个 AP（大圈，包含 A）
+  s += '<ellipse cx="235" cy="140" rx="145" ry="108" fill="rgba(59,130,246,0.10)" stroke="#3b82f6" stroke-opacity="0.75" stroke-width="1.5"/>';
+  // C：探测过这个 AP 的 SSID（另一个圈，与 B 可重叠）
+  s += '<circle cx="460" cy="140" r="96" fill="rgba(234,179,8,0.10)" stroke="#eab308" stroke-opacity="0.75" stroke-width="1.5"/>';
+  // A：当前已关联（严格画在 B 里面）
+  s += '<ellipse cx="305" cy="140" rx="62" ry="52" fill="rgba(34,197,94,0.16)" stroke="#22c55e" stroke-width="1.8"/>';
+  s += '<text x="150" y="42" font-size="12" fill="#93c5fd">B 曾关联过</text>';
+  s += '<text x="150" y="59" font-size="10" fill="#94a3b8">含 A，共 ' + r.b + ' 台</text>';
+  s += '<text x="305" y="132" text-anchor="middle" font-size="11" fill="#86efac">A 当前已关联</text>';
+  s += '<text x="305" y="155" text-anchor="middle" font-size="18" font-weight="700" fill="#22c55e">' + r.a + '</text>';
+  s += '<text x="505" y="42" font-size="12" fill="#facc15">C 探测过此 SSID</text>';
+  s += '<text x="505" y="59" font-size="10" fill="#94a3b8">' + (r.hidden ? '隐藏 SSID，无法匹配' : 'Probe 证据，不等于连上') + '</text>';
+  s += '<text x="150" y="185" font-size="10.5" fill="#93c5fd">B−A 历史未连</text>';
+  s += '<text x="150" y="204" font-size="17" font-weight="700" fill="#3b82f6">' + r.bOnly + '</text>';
+  s += '<text x="500" y="185" font-size="10.5" fill="#facc15">C−B 仅探测</text>';
+  s += '<text x="500" y="204" font-size="17" font-weight="700" fill="#eab308">' + r.cOnly + '</text>';
+  if (r.aC > 0) {
+    s += '<text x="372" y="113" font-size="9.5" fill="#a7f3d0">A∩C ' + r.aC + '</text>';
   }
-  shown.forEach((c, i) => {
-    const col = i % cols;
-    const row = Math.floor(i / cols);
-    const x = xs[col];
-    const y = 104 + row * rowH;
-    const color = rssiTone(c.last_rssi);
-    const rssi = c.last_rssi === null || c.last_rssi === undefined ? '—' : c.last_rssi + ' dBm';
-    const w = Number(c.last_rssi) >= -55 ? 2.2 : (Number(c.last_rssi) >= -70 ? 1.6 : 1.1);
-    s += '<line x1="' + apX + '" y1="' + apBottom + '" x2="' + x + '" y2="' + (y - 14) + '" stroke="' + color + '" stroke-opacity="0.55" stroke-width="' + w + '"/>';
-    s += '<rect x="' + (x - 145) + '" y="' + (y - 14) + '" width="290" height="36" rx="8" fill="#0b1220" stroke="' + color + '" stroke-opacity="0.65"/>';
-    s += '<text x="' + (x - 136) + '" y="' + (y - 1) + '" font-size="10.5" fill="#e2e8f0" font-family="monospace">' + esc(c.mac) + '</text>';
-    s += '<text x="' + (x - 136) + '" y="' + (y + 13) + '" font-size="9.5" fill="' + color + '">' + esc(rssi)
-       + ' · ' + esc((c.vendor || '未知厂商').slice(0, 18)) + ' · 包 ' + (c.packets || 0) + '</text>';
-  });
+  if (r.bC > 0) {
+    s += '<text x="372" y="178" font-size="9.5" fill="#fde68a">B−A∩C ' + r.bC + '</text>';
+  }
+  // D 不进入 Venn 主体：它不是这个 AP 的成员，只是 monitor 的未判定观测
+  s += '<rect x="22" y="250" width="636" height="22" rx="11" fill="rgba(107,114,128,0.08)" stroke="rgba(107,114,128,0.55)" stroke-dasharray="4 3"/>';
+  s += '<text x="340" y="265" text-anchor="middle" font-size="10" fill="#9ca3af">D 仅监测到 ' + r.d + ' 台 · 全局，不归属本 AP · 不是设备自己看到 AP</text>';
   s += '</svg>';
   return s;
 }
 
 function renderAPTopology() {
-  const aps = [...libItems].sort((a, b) => {
-    const ca = Object.keys(a.clients || {}).length;
-    const cb = Object.keys(b.clients || {}).length;
-    if (cb !== ca) return cb - ca;
-    return String(b.last_seen || '') > String(a.last_seen || '') ? 1 : -1;
+  const rows = [...libItems].map(ap => ({ap: ap, r: apRelationSets(ap)}));
+  rows.sort((x, y) => {
+    if (y.r.a !== x.r.a) return y.r.a - x.r.a;
+    if (y.r.b !== x.r.b) return y.r.b - x.r.b;
+    return String(y.ap.last_seen || '') > String(x.ap.last_seen || '') ? 1 : -1;
   });
-  const totalClients = aps.reduce((n, ap) => n + Object.keys(ap.clients || {}).length, 0);
-  const withClients = aps.filter(ap => Object.keys(ap.clients || {}).length).length;
-  document.getElementById('lib-status').textContent = '热点 ' + aps.length + ' 个 · 有客户端的热点 ' + withClients
-    + ' 个 · 客户端记录 ' + totalClients + ' 条';
+  const totalA = rows.reduce((n, x) => n + x.r.a, 0);
+  const totalB = rows.reduce((n, x) => n + x.r.b, 0);
+  const totalC = rows.reduce((n, x) => n + x.r.c, 0);
+  const totalD = rows.length ? rows[0].r.d : 0;
+  document.getElementById('lib-status').textContent = '热点 ' + rows.length + ' 个 · A 当前合计 ' + totalA
+    + ' · B 曾关联合计（按热点累计）' + totalB + ' · C 探测合计（按热点累计）' + totalC + ' · D 全局仅监测 ' + totalD + '（不归属单 AP）';
   const box = document.getElementById('lib-list');
-  if (!aps.length) {
+  if (!rows.length) {
     box.innerHTML = '<div class="empty-state"><div class="icon">📡</div><div>库里还没有热点记录，先扫描一次</div></div>';
     return;
   }
-  let html = '';
-  aps.forEach(ap => {
-    const clients = Object.values(ap.clients || {});
+  let html = '<div class="detail-note warn" style="margin-bottom:10px;">关系口径：A ⊆ B；C 与 A、B 可重叠；D 是 monitor 看到设备，但没有任何关联/Probe 证据，不能归属某个 AP，所以放在 Venn 外面。</div>';
+  rows.forEach(({ap, r}) => {
     html += '<div style="background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:10px;">'
       + '<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;">'
       + '<strong>' + esc(ap.essid || '(隐藏 SSID)') + '</strong>'
@@ -4191,16 +4480,356 @@ function renderAPTopology() {
       + '<span class="badge badge-blue">CH ' + esc(ap.channel || '?') + '</span>'
       + '<span class="badge">' + (ap.frequency || 0) + ' MHz</span>'
       + '<span class="badge">' + esc(ap.auth_mode || '—') + '</span>'
-      + '<span class="badge" style="background:rgba(34,197,94,0.15);color:#4ade80;">客户端 ' + clients.length + '</span>'
+      + deviceTypeBadge(ap)
+      + (ap.vendor ? '<span style="font-size:11px;color:var(--text2);">' + esc(ap.vendor) + '</span>' : '')
+      + '<span class="badge" style="background:rgba(34,197,94,0.15);color:#4ade80;">A 当前 ' + r.a + '</span>'
+      + '<span class="badge" style="background:rgba(59,130,246,0.15);color:#93c5fd;">B 曾关联 ' + r.b + '</span>'
+      + '<span class="badge" style="background:rgba(234,179,8,0.15);color:#facc15;">C 探测 ' + r.c + '</span>'
       + '<span class="badge" style="background:' + rssiBg(ap.best_rssi) + ';color:' + rssiTone(ap.best_rssi) + ';">最佳 ' + (ap.best_rssi === null || ap.best_rssi === undefined ? '—' : ap.best_rssi) + ' dBm</span>'
       + '</div>'
       + '<div style="margin-top:6px;font-size:11px;color:var(--text3);">首次 ' + esc(ap.first_seen || '—')
       + ' · 最近 ' + esc(ap.last_seen || '—') + ' · 记录 ' + (ap.scan_count || 0) + ' 次</div>'
-      + apTopologySvg(ap)
-      + (clients.length > 12 ? '<div style="margin-top:4px;font-size:11px;color:var(--text3);">另有 ' + (clients.length - 12) + ' 个客户端未显示</div>' : '')
+      + '<div style="margin-top:6px;font-size:11px;color:var(--text3);">'
+      + 'B−A 历史未连 <b style="color:#93c5fd;">' + r.bOnly + '</b>'
+      + ' · C−B 仅探测 <b style="color:#facc15;">' + r.cOnly + '</b>'
+      + ' · A∩C <b style="color:#86efac;">' + r.aC + '</b>'
+      + ' · B−A∩C <b style="color:#fde68a;">' + r.bC + '</b>'
+      + '</div>'
+      + apTopologySvg(ap, r)
       + '</div>';
   });
   box.innerHTML = html;
+}
+
+function shortMac(mac) {
+  const p = String(mac || '').split(':');
+  return p.slice(-3).join(':');
+}
+
+function buildOverviewData() {
+  const groups = [];
+  const byKey = new Map();
+  libItems.forEach(ap => {
+    const bssid = String(ap.bssid || '').toLowerCase();
+    const essid = String(ap.essid || '').trim();
+    const key = essid ? 'ssid:' + essid.toLowerCase() : 'bssid:' + bssid;
+    let g = byKey.get(key);
+    if (!g) {
+      g = {
+        key: key,
+        essid: essid,
+        label: essid || ('(隐藏 ' + shortMac(bssid) + ')'),
+        bssids: new Set(),
+        aps: [],
+        ever: new Set(),
+        current: new Set(),
+        probes: new Set()
+      };
+      byKey.set(key, g);
+      groups.push(g);
+    }
+    g.bssids.add(bssid);
+    g.aps.push(ap);
+    Object.keys(ap.clients || {}).forEach(m => g.ever.add(String(m).toLowerCase()));
+  });
+
+  const byBssid = new Map();
+  groups.forEach(g => g.bssids.forEach(b => byBssid.set(b, g)));
+  const devices = [];
+  (libDevices || []).forEach(dev => {
+    const mac = String(dev.mac || '').toLowerCase();
+    if (!mac) return;
+    const assoc = String(dev.association || 'none') === 'associated';
+    const currentBssid = String(dev.current_bssid || '').toLowerCase();
+    const currentGroup = assoc ? byBssid.get(currentBssid) : null;
+    if (currentGroup) {
+      currentGroup.current.add(mac);
+      currentGroup.ever.add(mac);
+    }
+    const probes = Array.isArray(dev.probed_essids)
+      ? dev.probed_essids.map(x => String(x)).filter(Boolean)
+      : [];
+    const everGroups = groups.filter(g => g.ever.has(mac));
+    const probeGroups = groups.filter(g => g.essid && probes.some(s => s.toLowerCase() === g.essid.toLowerCase()));
+    probeGroups.forEach(g => g.probes.add(mac));
+    const isD = !currentGroup && !everGroups.length && !probes.length;
+    devices.push({mac: mac, dev: dev, currentGroup: currentGroup, everGroups: everGroups,
+                  probeGroups: probeGroups, probes: probes, isD: isD});
+  });
+
+  groups.forEach(g => {
+    g.a = g.current.size;
+    g.b = g.ever.size;
+    g.c = g.probes.size;
+    g.bOnly = [...g.ever].filter(m => !g.current.has(m)).length;
+    g.cOnly = [...g.probes].filter(m => !g.ever.has(m)).length;
+    const rssis = g.aps.map(a => Number(a.best_rssi))
+      .filter(v => Number.isFinite(v) && v >= -100 && v <= -2);
+    g.best_rssi = rssis.length ? Math.max(...rssis) : null;
+    g.channels = [...new Set(g.aps.map(a => a.channel).filter(v => Number(v) > 0))]
+      .sort((a, b) => Number(a) - Number(b));
+    const typeLabels = [...new Set(g.aps.map(a => String(a.device_type_label || '').trim())
+      .filter(x => x && x !== '未知'))];
+    g.apTypeLabel = typeLabels.length ? typeLabels.join(' / ') : '未知 AP';
+  });
+
+  return {groups: groups, devices: devices, dCount: devices.filter(x => x.isD).length};
+}
+
+function overviewEdgeSvg(from, g, kind, bend) {
+  const angle = Math.atan2(from.y - g.cy, from.x - g.cx);
+  const ex = g.cx + Math.cos(angle) * g.rx * 0.92;
+  const ey = g.cy + Math.sin(angle) * g.ry * 0.92;
+  const color = kind === 'history' ? '#3b82f6' : '#eab308';
+  const dash = kind === 'history' ? 'stroke-dasharray="6 4"' : 'stroke-dasharray="3 4"';
+  const marker = kind === 'probe' ? ' marker-end="url(#ovProbeArrow)"' : '';
+  if (bend) {
+    const mx = (from.x + ex) / 2;
+    const my = (from.y + ey) / 2 + bend;
+    return '<path d="M' + from.x + ' ' + from.y + ' Q' + mx + ' ' + my + ' ' + ex + ' ' + ey
+      + '" fill="none" stroke="' + color + '" stroke-opacity="0.62" stroke-width="1.2" ' + dash + marker + '/>';
+  }
+  return '<line x1="' + from.x + '" y1="' + from.y + '" x2="' + ex + '" y2="' + ey
+    + '" stroke="' + color + '" stroke-opacity="0.6" stroke-width="1.2" ' + dash + marker + '/>';
+}
+
+function overviewNodeSvg(d, p) {
+  const dev = d.dev || {};
+  const isCurrent = !!d.currentGroup;
+  const color = isCurrent ? '#22c55e'
+    : (d.everGroups.length ? '#3b82f6' : (d.probes.length ? '#eab308' : '#6b7280'));
+  const fill = isCurrent ? 'rgba(34,197,94,0.20)'
+    : (d.everGroups.length ? 'rgba(59,130,246,0.16)' : (d.probes.length ? 'rgba(234,179,8,0.16)' : 'rgba(107,114,128,0.18)'));
+  const type = String(dev.device_type_label || '未知');
+  const title = d.mac + ' · ' + type
+    + (isCurrent ? ' · 当前 ' + (dev.current_essid || dev.current_bssid || '') : '')
+    + (d.probes.length ? ' · Probe ' + d.probes.join(', ') : '');
+  return '<g style="cursor:pointer" onclick="openDeviceDetail(\'' + esc(d.mac) + '\')">'
+    + '<rect x="' + (p.x - 58) + '" y="' + (p.y - 7) + '" width="116" height="15" rx="7" fill="' + fill + '" stroke="' + color + '" stroke-opacity="0.8"/>'
+    + '<circle cx="' + (p.x - 48) + '" cy="' + p.y + '" r="2.2" fill="' + color + '"/>'
+    + '<text x="' + (p.x - 42) + '" y="' + (p.y + 3.5) + '" font-size="9" font-family="monospace" fill="#e2e8f0">' + esc(shortMac(d.mac)) + '</text>'
+    + '<title>' + esc(title) + '</title>'
+    + '</g>';
+}
+
+function renderOverviewMap() {
+  const data = buildOverviewData();
+  const groups = data.groups.sort((x, y) => (y.a - x.a) || (y.b - x.b) || x.label.localeCompare(y.label));
+  globalThis._overviewGroups = groups;
+  const box = document.getElementById('lib-list');
+  const totalA = groups.reduce((n, g) => n + g.a, 0);
+  const totalB = groups.reduce((n, g) => n + g.b, 0);
+  const totalC = data.devices.filter(d => d.probes.length).length;
+  document.getElementById('lib-status').textContent = '总览Venn：' + groups.length + ' 个热点名 / '
+    + libItems.length + ' 个 BSSID · 设备 ' + data.devices.length + ' 台 · A 当前 ' + totalA
+    + ' · B 曾关联 ' + totalB + ' · C Probe ' + totalC + ' · D 仅监测 ' + data.dCount;
+  if (!groups.length) {
+    box.innerHTML = '<div class="empty-state"><div class="icon">🗺️</div><div>库里还没有热点记录，先扫描一次</div></div>';
+    return;
+  }
+
+  const W = 1440;
+  const top = 118;
+  const cellH = 230;
+  const cols = Math.min(4, Math.max(1, groups.length));
+  const rows = Math.ceil(groups.length / cols);
+  const cellW = W / cols;
+  groups.forEach((g, i) => {
+    const c = i % cols;
+    const r = Math.floor(i / cols);
+    g.cx = cellW * (c + 0.5);
+    g.cy = top + r * cellH + 90;
+    const k = Math.min(g.a, 7);
+    g.rx = 95 + k * 9;
+    g.ry = 58 + k * 5;
+  });
+
+  const outer = data.devices.filter(d => !d.currentGroup);
+  const knownSSIDs = new Set(groups.filter(g => g.essid).map(g => g.essid.toLowerCase()));
+  const targetMap = new Map();
+  data.devices.forEach(d => {
+    d.probes.forEach(s => {
+      const key = String(s).toLowerCase();
+      if (!knownSSIDs.has(key) && !targetMap.has(key)) {
+        targetMap.set(key, {ssid: String(s), cx: 0, cy: 0, rx: 100, ry: 14});
+      }
+    });
+  });
+  const targets = [...targetMap.values()];
+  const bottomTop = top + rows * cellH + 18;
+  const outerRowsN = Math.max(1, outer.length);
+  const outerX = 560;
+  const outerStartY = bottomTop + 82;
+  const outerBottom = outerStartY + (outerRowsN - 1) * 34 + 22;
+  const targetBottom = bottomTop + 68 + Math.max(0, targets.length - 1) * 38 + 22;
+  const H = Math.max(bottomTop + 120, outerBottom + 24, targetBottom + 24);
+  const pos = new Map();
+
+  groups.forEach(g => {
+    const list = [...g.current].sort();
+    const dcols = list.length > 4 ? 2 : 1;
+    const drows = Math.max(1, Math.ceil(list.length / dcols));
+    const stepY = 18;
+    const startY = g.cy - ((drows - 1) * stepY) / 2 + 8;
+    list.forEach((mac, i) => {
+      const c = i % dcols;
+      const r = Math.floor(i / dcols);
+      const x = g.cx + (c - (dcols - 1) / 2) * 118;
+      const y = startY + r * stepY;
+      pos.set(mac, {x: x, y: y, g: g});
+    });
+  });
+
+  outer.forEach((d, i) => {
+    pos.set(d.mac, {x: outerX, y: outerStartY + i * 34, g: null});
+  });
+  targets.forEach((t, i) => {
+    t.cx = W - 190;
+    t.cy = bottomTop + 68 + i * 38;
+  });
+
+  let edges = '';
+  let probeEdgeSeq = 0;
+  data.devices.forEach(d => {
+    const from = pos.get(d.mac);
+    if (!from) return;
+    d.everGroups.forEach(g => {
+      if (g !== d.currentGroup) edges += overviewEdgeSvg(from, g, 'history');
+    });
+    d.probeGroups.forEach(g => {
+      if (g === d.currentGroup) return;
+      if (d.everGroups.includes(g)) return;
+      edges += overviewEdgeSvg(from, g, 'probe', ((probeEdgeSeq++ % 3) - 1) * 10);
+    });
+    d.probes.forEach(s => {
+      const t = targetMap.get(String(s).toLowerCase());
+      if (t) {
+        // 未归属设备竖向平铺，目标也竖向排列：直线连接，避免弧线交叉/重叠
+        edges += overviewEdgeSvg(from, t, 'probe', 0);
+      }
+    });
+  });
+
+  let svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" style="width:100%;height:auto;display:block;">';
+  svg += '<defs>'
+    + '<pattern id="ovGrid" width="40" height="40" patternUnits="userSpaceOnUse">'
+    + '<path d="M0 40H40V0" stroke="rgba(148,163,184,0.055)" fill="none"/></pattern>'
+    + '<marker id="ovProbeArrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">'
+    + '<path d="M0,0 L8,4 L0,8 z" fill="#eab308" fill-opacity="0.85"/></marker>'
+    + '</defs>';
+  svg += '<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="rgba(11,18,32,0.45)"/>';
+  svg += '<rect x="0" y="0" width="' + W + '" height="' + H + '" fill="url(#ovGrid)"/>';
+
+  groups.forEach((g, i) => {
+    const tone = rssiTone(g.best_rssi);
+    svg += '<ellipse cx="' + g.cx + '" cy="' + g.cy + '" rx="' + g.rx + '" ry="' + g.ry
+      + '" fill="' + rssiBg(g.best_rssi) + '" stroke="' + tone + '" stroke-opacity="0.85" stroke-width="1.5"'
+      + ' style="cursor:pointer" onclick="openOverviewAP(' + i + ')"/>';
+  });
+
+  // 未归属设备不是肚子，只是底部竖向平铺的客户端；肚子只代表 AP/热点
+  svg += edges;
+
+  groups.forEach(g => {
+    const label = g.label.length > 26 ? g.label.slice(0, 25) + '…' : g.label;
+    const typeLabel = (g.apTypeLabel || '未知 AP');
+    const typeShort = typeLabel.length > 22 ? typeLabel.slice(0, 21) + '…' : typeLabel;
+    const channels = g.channels.length ? 'CH ' + g.channels.join('/') : 'CH ?';
+    svg += '<text x="' + g.cx + '" y="' + (g.cy - g.ry + 16) + '" text-anchor="middle" font-size="12.5" font-weight="700" fill="#e2e8f0">' + esc(label) + '</text>';
+    svg += '<text x="' + g.cx + '" y="' + (g.cy - g.ry + 31) + '" text-anchor="middle" font-size="9.5" fill="#fbbf24">' + esc(typeShort) + '</text>';
+    svg += '<text x="' + g.cx + '" y="' + (g.cy - g.ry + 45) + '" text-anchor="middle" font-size="9" fill="#94a3b8">'
+      + g.bssids.size + ' BSSID · ' + esc(channels) + '</text>';
+    svg += '<text x="' + g.cx + '" y="' + (g.cy + g.ry - 9) + '" text-anchor="middle" font-size="9.5" fill="#cbd5e1">'
+      + 'A ' + g.a + ' · B ' + g.b + ' · C ' + g.c + '</text>';
+  });
+
+  svg += '<rect x="34" y="' + (bottomTop + 18) + '" width="' + (W - 68) + '" height="' + (H - bottomTop - 32)
+    + '" rx="14" fill="rgba(107,114,128,0.055)" stroke="rgba(107,114,128,0.45)" stroke-dasharray="5 5"/>';
+  svg += '<text x="54" y="' + (bottomTop + 42) + '" font-size="11" fill="#9ca3af">未归属设备（竖向平铺，不放进肚子里）；右侧 = 未发现 AP 的 Probe 目标</text>';
+  svg += '<text x="54" y="' + (bottomTop + 58) + '" font-size="10" fill="#6b7280">只有热点/AP 才是肚子；客户端只作为独立节点出现 · D 仅监测 ' + data.dCount + ' 台</text>';
+  if (targets.length) {
+    svg += '<text x="' + (W - 300) + '" y="' + (bottomTop + 42) + '" font-size="11" fill="#facc15">Probe 目标（未发现 AP）</text>';
+  }
+  svg += '<text x="' + outerX + '" y="' + (outerStartY - 12) + '" text-anchor="middle" font-size="10" fill="#9ca3af">未归属客户端</text>';
+
+  data.devices.forEach(d => {
+    const p = pos.get(d.mac);
+    if (!p) return;
+    svg += overviewNodeSvg(d, p);
+  });
+
+  targets.forEach(t => {
+    const label = t.ssid.length > 24 ? t.ssid.slice(0, 23) + '…' : t.ssid;
+    svg += '<rect x="' + (t.cx - 100) + '" y="' + (t.cy - 13) + '" width="200" height="26" rx="13" fill="rgba(234,179,8,0.10)" stroke="#eab308" stroke-opacity="0.7" stroke-dasharray="3 3"/>';
+    svg += '<text x="' + t.cx + '" y="' + (t.cy + 4) + '" text-anchor="middle" font-size="9.5" fill="#facc15">? ' + esc(label) + '</text>';
+  });
+  svg += '</svg>';
+
+  box.innerHTML = '<div class="detail-note warn" style="margin-bottom:10px;">每个热点名 = 一个肚子（肚子只代表 AP/热点）；肚子里只放 A 当前关联。B−A 历史用蓝色虚线、C Probe 用黄色点线挂在外面；未归属客户端在底部竖向平铺，不再放进肚子里。点肚子看热点详情，点设备看设备档案。一个设备只出现一次。</div>'
+    + '<div style="overflow:auto;border:1px solid var(--border);border-radius:12px;background:#0b1220;">' + svg + '</div>'
+    + '<div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:10px;font-size:11px;color:var(--text3);">'
+    + '<span><b style="color:#22c55e;">●</b> 当前连接，在肚子里</span>'
+    + '<span><b style="color:#3b82f6;">┄</b> 曾经关联，当前未连此 AP</span>'
+    + '<span><b style="color:#eab308;">┅→</b> 客户端 Probe 该 SSID</span>'
+    + '<span><b style="color:#6b7280;">◌</b> D 仅监测，无关系线</span>'
+    + '</div>';
+}
+
+function openOverviewAP(index) {
+  const g = (globalThis._overviewGroups || [])[index];
+  if (!g) return;
+  const m = document.getElementById('device-modal');
+  const body = document.getElementById('device-modal-body');
+  const sub = document.getElementById('device-modal-sub');
+  if (!m || !body) return;
+  const title = m.querySelector('.modal-title');
+  if (title) title.textContent = '热点详情 · ' + g.label;
+  if (sub) sub.textContent = '同一个 SSID 的不同 BSSID（不同射频/AP），下面是每个 BSSID 的热点为中心 Venn；这不是两次扫描结果';
+  const latestSeen = g.aps.map(a => String(a.last_seen || '')).filter(Boolean).sort().pop() || '';
+  let html = '<div class="detail-note warn" style="margin-bottom:10px;">热点名：<b>' + esc(g.label)
+    + '</b> · 类型：<b>' + esc(g.apTypeLabel || '未知 AP') + '</b> · ' + g.bssids.size + ' 个 BSSID · A 当前 ' + g.a + ' / B 曾关联 ' + g.b + ' / C Probe ' + g.c + '</div>'
+    + '<div class="detail-note" style="margin-bottom:10px;">同一个 SSID 可能同时有 2.4G 和 5G 两个 BSSID（或两台 AP）。客户端关联是按 BSSID 统计的，所以会出现一个 BSSID 有客户端、另一个为 0；不是两次扫描。最近一次出现：<b>' + esc(latestSeen || '—') + '</b>。</div>';
+  g.aps.forEach(ap => {
+    const r = apRelationSets(ap);
+    const clients = Object.keys(ap.clients || {}).sort();
+    const isLatest = latestSeen && String(ap.last_seen || '') === latestSeen;
+    const latestBadge = isLatest
+      ? '<span class="badge" style="background:rgba(34,197,94,0.18);color:#4ade80;font-size:10px;">最新</span>'
+      : '';
+    html += '<div class="detail-section"><h4>'
+      + esc(ap.essid || '(隐藏 SSID)') + ' <span style="font-family:monospace;font-weight:400;color:var(--accent);">' + esc(ap.bssid) + '</span> '
+      + getBandBadge(ap.channel) + ' ' + latestBadge + ' ' + deviceTypeBadge(ap)
+      + ' <span class="badge" style="background:rgba(59,130,246,0.15);color:#60a5fa;font-size:10px;">客户端 ' + clients.length + '</span>'
+      + '</h4>';
+    html += '<div class="detail-kv">'
+      + '<span>厂商 <b>' + esc(ap.vendor || '未知') + '</b></span>'
+      + '<span>频道 <b>' + esc(ap.channel || '?') + '</b></span>'
+      + '<span>加密 <b>' + esc(ap.auth_mode || '—') + '</b></span>'
+      + '<span>最佳 <b>' + (ap.best_rssi === null || ap.best_rssi === undefined ? '—' : ap.best_rssi) + ' dBm</b></span>'
+      + '<span>首次 <b>' + esc(ap.first_seen || '—') + '</b></span>'
+      + '<span>最近 <b>' + esc(ap.last_seen || '—') + '</b></span>'
+      + '</div>';
+    html += apTopologySvg(ap, r);
+    if (clients.length) {
+      let rows = '';
+      clients.forEach(mac => {
+        const c = ap.clients[mac] || {};
+        const pwr = c.last_rssi !== null && c.last_rssi !== undefined ? c.last_rssi : c.power;
+        rows += '<tr><td><button class="link-btn" onclick="openDeviceDetail(\'' + esc(mac) + '\')">' + esc(mac) + '</button></td>'
+          + '<td>' + deviceTypeBadge(c) + '</td>'
+          + '<td>' + esc(c.vendor || '未知') + '</td>'
+          + '<td>' + (pwr === null || pwr === undefined ? '—' : pwr) + ' dBm</td>'
+          + '<td style="font-family:monospace;font-size:10px;">' + (c.packets || 0) + '</td></tr>';
+      });
+      html += '<div style="margin-top:10px;font-size:12px;color:var(--text2);">当前关联客户端 (' + clients.length + ')</div>'
+        + '<div style="overflow-x:auto;"><table style="min-width:620px;"><thead><tr><th>MAC</th><th>类型</th><th>厂商</th><th>信号</th><th>包数</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+    } else {
+      html += '<div class="detail-note" style="margin-top:10px;">这个 BSSID 当前没有关联客户端。</div>';
+    }
+    html += '</div>';
+  });
+  body.innerHTML = html;
+  m.classList.add('open');
 }
 
 function renderTopology() {
@@ -4424,6 +5053,26 @@ function escapeHtml(s) {
 
 // 页面加载时获取历史扫描记录（直接调用，script 在页面底部，DOM 已就绪）
 loadScanHistory();
+
+async function resumeScanIfRunning() {
+  try {
+    const d = await (await fetch('/api/scan/status', {cache: 'no-store'})).json();
+    if (d.status !== 'scanning') return;
+    isScanning = true;
+    scanContinuous = !!d.continuous;
+    const btn = document.getElementById('scan-btn');
+    btn.textContent = '停止扫描';
+    btn.className = 'btn btn-danger';
+    const cont = document.getElementById('scan-cont-btn');
+    if (cont) cont.disabled = true;
+    document.getElementById('scan-status').className = 'status-box status-running';
+    document.getElementById('scan-status').innerHTML = '<span class="spinner"></span> 扫描 #' + (d.scan_id || '') + ' 仍在运行，已恢复轮询；每 15 秒自动保存';
+    if (scanPoller) clearInterval(scanPoller);
+    scanPoller = setInterval(pollScan, 1000);
+    pollScan();
+  } catch (e) {}
+}
+resumeScanIfRunning();
 
 function selectTarget(bssid, channel, essid) {
   currentTarget = {bssid, channel, essid};
@@ -4852,7 +5501,7 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.6.4 已启动")
+    print("  AirWave v0.6.7 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")

@@ -10,6 +10,8 @@ wordlists/
 *.log
 __pycache__/
 *.pyc
+_tmp/
+downloads/
 
 # 配置文件（包含敏感信息）
 config.json
