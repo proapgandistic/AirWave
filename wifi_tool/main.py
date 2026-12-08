@@ -255,6 +255,25 @@ def _classify_device(d: dict) -> dict:
         return result("tv", "电视/投屏设备", 0.75, "Probe 含电视/投屏特征")
 
     # 2) 厂商只能给到“设备族”，不能精确到型号
+    if any(t in vendor for t in ("midea", "gree electric", "haier", "hisense",
+                                  "air-conditioning", "electric appliances")):
+        if "midea" in vendor:
+            label = "美的空调/家电（推断）"
+        elif "gree" in vendor:
+            label = "格力空调/家电（推断）"
+        elif "haier" in vendor:
+            label = "海尔家电（推断）"
+        else:
+            label = "空调/家电（推断）"
+        return result("appliance", label, 0.78, "厂商为家电厂商")
+    if "raspberry pi" in vendor:
+        return result("sbc", "树莓派/单板电脑（推断）", 0.85, "厂商为 Raspberry Pi")
+    if any(t in vendor for t in ("synology", "qnap")):
+        return result("nas", "NAS/网络存储（推断）", 0.80, "厂商为 NAS 厂商")
+    if any(t in vendor for t in ("sonos", "bose", "harman", "jbl")):
+        return result("speaker", "智能音箱/音响（推断）", 0.72, "厂商为音响厂商")
+    if any(t in vendor for t in ("nintendo", "sony interactive")):
+        return result("console", "游戏主机（推断）", 0.78, "厂商为游戏主机厂商")
     if "apple" in vendor:
         return result("apple", "Apple 设备（类型待定）", 0.60, "厂商为 Apple")
     if any(t in vendor for t in ("samsung", "xiaomi", "huawei", "oppo", "vivo", "oneplus", "realme", "motorola")):
@@ -2807,7 +2826,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.6.9</title>
+<title>AirWave v0.6.10</title>
 <style>
 @font-face {
   font-family: 'JetBrains Mono';
@@ -3282,7 +3301,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:var(--font-code);">v0.6.9</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:var(--font-code);">v0.6.10</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('assets')">资产</button>
@@ -3686,7 +3705,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:var(--font-code);">v0.6.9</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:var(--font-code);">v0.6.10</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -3714,7 +3733,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
   </div>
 </div>
 
-<div class="footer">AirWave v0.6.9 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.6.10 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -5539,7 +5558,7 @@ loadConfig();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.6.9 已启动")
+    print("  AirWave v0.6.10 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")

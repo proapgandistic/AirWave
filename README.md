@@ -4,7 +4,7 @@
   <p><strong>WiFi WPA2 安全测试自动化工具</strong></p>
   <p>
     <a href="https://github.com/proapgandistic/AirWave/releases">
-      <img src="https://img.shields.io/badge/release-v0.6.9-blue.svg" alt="Release">
+      <img src="https://img.shields.io/badge/release-v0.6.10-blue.svg" alt="Release">
     </a>
     <a href="https://github.com/proapgandistic/AirWave/blob/master/LICENSE">
       <img src="https://img.shields.io/badge/license-GPLv3-green.svg" alt="License">
@@ -184,6 +184,11 @@ AirWave/
 ```
 
 ## 版本历史
+
+### v0.6.10 (2026-12-08)
+- 扩展客户端厂商识别：美的/格力/海尔等家电厂商、Raspberry Pi、NAS、音响、游戏主机
+- 修复 `GD Midea Air-Conditioning Equipment`、`Raspberry Pi Trading` 等厂商明明可读却显示“未知”的问题
+- 旧设备档案在读取时按新规则重新推断，无需重新扫描
 
 ### v0.6.9 (2026-12-08)
 - 全局英文与数字统一为 JetBrains Mono；字体随服务本地加载，不依赖系统安装或外网
