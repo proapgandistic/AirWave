@@ -129,4 +129,4 @@ ssh -i C:\Users\7950x\.ssh\id_ed25519 -p 7024 kali@127.0.0.1
 
 ## 8. 当前部署备注（2026-12-20）
 
-v0.7.2 文件已推送到 Pi，`airwave-edge-sync`、`airwave-field-scan`、`airwave-web` 已重启并 active；中心 GPS 来源为 `owntracks`，扫描/GPS 待传队列均为 0。`pcap_archive/` 已按批次生成 `20261220_163734`、`20261220_163833`、`20261220_163930` 三个目录；临时 `/tmp/wifiscan_*.cap` 仍会被下一轮扫描覆盖，历史包以归档目录为准。
+v0.7.2 文件已推送到 Pi，`airwave-edge-sync`、`airwave-field-scan`、`airwave-web` 已重启并 active；中心 GPS 来源为 `owntracks`，扫描/GPS 待传队列均为 0。当前 Pi 已回到家里内网 `192.168.31.75/24`，LAN SSH `22` 可直连；`pi-ssh` FRP 代理在面板为 offline，属内网 hairpin/回连口径，不能据此判断 Pi 离线。`pcap_archive/` 已按批次持久化；临时 `/tmp/wifiscan_*.cap` 仍会被下一轮扫描覆盖，历史包以归档目录为准。
