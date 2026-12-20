@@ -45,7 +45,7 @@ HOP_BY_HOP = {
 
 
 class LocationProxyHandler(BaseHTTPRequestHandler):
-    server_version = "AirWaveTLSEdge/0.7.1"
+    server_version = "AirWaveTLSEdge/0.7.2"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt: str, *args) -> None:

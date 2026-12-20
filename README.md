@@ -4,7 +4,7 @@
   <p><strong>WiFi WPA2 安全测试自动化工具</strong></p>
   <p>
     <a href="https://github.com/proapgandistic/AirWave/releases">
-      <img src="https://img.shields.io/badge/release-v0.7.1-blue.svg" alt="Release">
+      <img src="https://img.shields.io/badge/release-v0.7.2-blue.svg" alt="Release">
     </a>
     <a href="https://github.com/proapgandistic/AirWave/blob/master/LICENSE">
       <img src="https://img.shields.io/badge/license-GPLv3-green.svg" alt="License">
@@ -26,7 +26,7 @@
 
 ---
 
-WiFi WPA2 安全测试自动化工具。Kali 树莓派负责扫描抓包，FTW 中心库汇聚 GPS 轨迹、AP/STA 目标事件与边缘状态，Windows GPU 节点负责离线破解，全程在浏览器 Web UI 操作。当前版本 **v0.7.1**。
+WiFi WPA2 安全测试自动化工具。Kali 树莓派负责扫描抓包，FTW 中心库汇聚 GPS 轨迹、AP/STA 目标事件与边缘状态，Windows GPU 节点负责离线破解，全程在浏览器 Web UI 操作。当前版本 **v0.7.2**。
 
 ## 功能特性
 
@@ -233,6 +233,10 @@ WiFi WPA2 安全测试自动化工具。Kali 树莓派负责扫描抓包，FTW �
 
 口径说明：地图上的坐标是采集者（Pi / 手机）听到目标时的观察者位置，不代表 AP 或 STA 的物理安装位置；随机 MAC、Probe Request 和未关联 STA 不能直接等同人数。
 
+## Agent 链路清单
+
+外场采集排障前先读 [`docs/AGENT_LINK_CHECKLIST.md`](docs/AGENT_LINK_CHECKLIST.md)：清单分别列出 GPS/OwnTracks/WSS、Pi 扫描边缘同步、FRP 7024 SSH 隧道、FTW/Pi 端口和 30 秒检查顺序。总手册对应 `devstuff/for_agent/README.md` §9.13。
+
 ## 硬件要求
 
 | 设备 | 要求 |
@@ -324,6 +328,7 @@ cd AirWave
 AirWave/
 ├── VERSION                  # 发布版本号
 ├── README.md / CAPABILITY_MATRIX.md
+├── docs/                    # Agent 链路清单、外场截图与补充说明
 ├── center/                  # FTW 中心观测服务、SQLite 入库、TLS 边缘、MQTT 桥、观测页
 │   ├── server.py / db.py / mqtt_bridge.py / tls_edge_proxy.py
 │   ├── web/                 # 观测中心与轨迹接入页
@@ -341,6 +346,10 @@ AirWave/
 ```
 
 ## 版本历史
+
+### v0.7.2 (2026-12-20)
+- 新增 `docs/AGENT_LINK_CHECKLIST.md`：固定 FRP 控制面、SSH 代理、GPS/OwnTracks/WSS、Pi 扫描边缘同步、中心入库之间的口径与端口检查顺序
+- 总手册 `devstuff/for_agent/README.md` §9.13 同步同一清单，避免后续 Agent 把 7000 控制面、7024 SSH 隧道、8000 Pi Web、28080 业务边缘混为一条通道
 
 ### v0.7.1 (2026-12-20)
 - 连续扫描循环在每轮结束后把 `/tmp/wifiscan_bg-*.cap`、`/tmp/wifiscan_a-*.cap`、`/tmp/wifiscan_tool-*.cap` 复制到 `pcap_archive/<批次时间戳>/`，避免下一轮清理临时包时丢失本轮抓包
