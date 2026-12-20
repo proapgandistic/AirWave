@@ -4461,7 +4461,7 @@ HTML_PAGE = r"""
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>AirWave v0.7.2</title>
+<title>AirWave v0.8.0</title>
 <style>
 @font-face {
   font-family: 'JetBrains Mono';
@@ -5008,7 +5008,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
 <body>
 
 <div class="header">
-  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:var(--font-code);">v0.7.2</span></h1>
+  <h1><span class="dot"></span> AirWave <span style="font-size:12px; font-weight:400; color:var(--text2); font-family:var(--font-code);">v0.8.0</span></h1>
   <div class="tabs">
     <button class="tab active" onclick="switchTab('scan')">扫描</button>
     <button class="tab" onclick="switchTab('gps')">定位</button>
@@ -5116,7 +5116,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title">
         <span>定位链路</span>
-        <span style="margin-left:auto;font-size:12px;color:var(--text2);font-weight:normal;">每 3 秒刷新 · iPhone 优先，超时后自动落到 Android</span>
+        <span style="margin-left:auto;font-size:12px;color:var(--text2);font-weight:normal;">每 3 秒刷新 · iPhone / OwnTracks 定位</span>
       </div>
       <div id="gps-active-box" style="display:grid;grid-template-columns:minmax(220px,1.2fr) minmax(260px,1fr);gap:14px;align-items:stretch;">
         <div style="border:1px solid var(--border);border-radius:12px;padding:16px;background:linear-gradient(135deg,rgba(34,211,238,0.10),rgba(59,130,246,0.06));">
@@ -5177,7 +5177,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
       </div>
       <div id="gps-events" style="display:flex;flex-direction:column;gap:7px;"></div>
       <div class="detail-note" style="margin-top:12px;line-height:1.75;">
-        Android GPSLogger 的 15 秒周期坐标不写入事件流，避免刷屏；这里保留 iPhone OwnTracks 的位置、status、异常报文和来源切换记录。
+        iPhone OwnTracks 的位置、status、异常报文和来源切换记录写入事件流；周期坐标已进入时序样本库，不在这里刷屏。
       </div>
     </div>
 
@@ -5185,7 +5185,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
       <div class="card-title"><span>局域网设备直报开关</span></div>
       <div style="display:flex;gap:16px;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;">
         <div class="detail-note" style="margin:0;max-width:760px;line-height:1.75;">
-          开启后，iPhone/Android 可把下面的 Pi 局域网地址作为上报入口；FTW 链路健康时实时转发到中心，FTW 不可达时先写入 Pi，恢复后自动补传。关闭后 Pi 拒绝设备直接 POST，只从 FTW 拉取中心快照。
+          开启后，iPhone 可把下面的 Pi 局域网地址作为上报入口；FTW 链路健康时实时转发到中心，FTW 不可达时先写入 Pi，恢复后自动补传。关闭后 Pi 拒绝设备直接 POST，只从 FTW 拉取中心快照。
         </div>
         <label style="display:inline-flex;align-items:center;gap:9px;font-size:13px;font-weight:700;cursor:pointer;user-select:none;">
           <input id="direct-ingest-toggle" type="checkbox" checked onchange="setDirectIngest(this.checked)" style="width:18px;height:18px;accent-color:#22d3ee;cursor:pointer;" />
@@ -5729,7 +5729,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
     <div class="card">
       <div class="card-title"><span>关于 AirWave</span></div>
       <div style="font-size:14px; line-height:2.2;">
-        <div>版本：<span style="color:var(--accent); font-family:var(--font-code);">v0.7.2</span></div>
+        <div>版本：<span style="color:var(--accent); font-family:var(--font-code);">v0.8.0</span></div>
         <div>邮箱：<a href="mailto:806414615@qq.com" style="color:var(--accent); text-decoration:none;">806414615@qq.com</a></div>
         <div>网站：<a href="https://github.com/proapgandistic/AirWave" target="_blank" style="color:var(--accent); text-decoration:none;">https://github.com/proapgandistic/AirWave</a></div>
         <div>相关项目：<a href="https://github.com/proapgandistic/PiSubGhz" target="_blank" style="color:var(--accent); text-decoration:none;">PiSubGhz</a>（树莓派 Sub-GHz 工具）</div>
@@ -5757,7 +5757,7 @@ button, .tab, .btn, .btn-sm { touch-action: manipulation; -webkit-user-select: n
   </div>
 </div>
 
-<div class="footer">AirWave v0.7.2 · 仅供学习与授权测试使用</div>
+<div class="footer">AirWave v0.8.0 · 仅供学习与授权测试使用</div>
 
 <script>
 let currentTarget = null;
@@ -5849,7 +5849,7 @@ async function refreshGpsEvents() {
     const d = await (await fetch('/api/location/events?limit=18', {cache: 'no-store'})).json();
     const events = d.events || [];
     if (!events.length) {
-      box.innerHTML = '<div class="empty-state" style="padding:18px;">暂无 iPhone/通用来源事件；Android 周期坐标不写入此流。</div>';
+      box.innerHTML = '<div class="empty-state" style="padding:18px;">暂无 iPhone OwnTracks 来源事件。</div>';
       return;
     }
     box.innerHTML = events.map(e => {
@@ -5909,15 +5909,13 @@ async function refreshGps() {
 
   const fallbackMin = Math.round((d.fallback_sec || 900) / 60);
   document.getElementById('gps-priority').innerHTML = [
-    ['1', 'iPhone / OwnTracks', 100],
-    ['2', 'Android / GPSLogger', 50],
-    ['3', '其他通用来源', 10]
+    ['1', 'iPhone / OwnTracks', 100]
   ].map(([n, name]) =>
     '<div style="display:flex;align-items:center;gap:9px;"><span style="width:20px;height:20px;border-radius:50%;background:rgba(34,211,238,0.16);color:#22d3ee;display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:700;">' + n + '</span><span>' + name + '</span></div>'
-  ).join('') + '<div style="color:var(--text3);font-size:12px;line-height:1.7;">iPhone 有有效坐标时优先采用；超过 ' + fallbackMin + ' 分钟未更新且 Android 仍新鲜时，临时使用 Android，iPhone 恢复后自动切回。</div>';
+  ).join('') + '<div style="color:var(--text3);font-size:12px;line-height:1.7;">当前接入组合为 Pi + iPhone(OwnTracks)；iPhone 坐标超过 ' + fallbackMin + ' 分钟未更新时，保留最后已知坐标用于扫描标记。</div>';
 
   let reason = '当前按来源优先级自动选择。';
-  if (d.selection_reason === 'fresh_fallback') reason = 'iPhone 坐标已超过跌落阈值，当前临时采用新鲜的 Android 坐标；iPhone 恢复上报后会自动切回。';
+  if (d.selection_reason === 'fresh_fallback') reason = 'iPhone 坐标已超过跌落阈值，当前采用仍新鲜的来源坐标；iPhone 恢复上报后会自动切回。';
   if (d.selection_reason === 'stale_last_known') reason = '所有来源都超过新鲜阈值，当前保留优先级最高的最后已知坐标用于扫描标记。';
   if (d.selection_reason === 'locked') reason = '当前为手动锁定来源；即使坐标超过自动跌落时间，也继续使用该来源最后已知位置。切回自动后恢复 iPhone 优先策略。';
   if (d.selection_reason === 'no_location') reason = '还没有任何手机上报有效坐标。';
@@ -5925,11 +5923,9 @@ async function refreshGps() {
 
   const mode = d.selection_mode || 'priority';
   const hasIphone = sources.some(s => s.key === 'owntracks' && s.lat !== null);
-  const hasAndroid = sources.some(s => s.key === 'gpslogger' && s.lat !== null);
   const modeDefs = [
     {key: 'priority', label: '自动：iPhone 优先', color: '#22d3ee', disabled: false},
-    {key: 'lock:owntracks', label: '锁定 iPhone', color: '#22c55e', disabled: !hasIphone},
-    {key: 'lock:gpslogger', label: '锁定 Android', color: '#38bdf8', disabled: !hasAndroid}
+    {key: 'lock:owntracks', label: '锁定 iPhone', color: '#22c55e', disabled: !hasIphone}
   ];
   document.getElementById('gps-mode-buttons').innerHTML = modeDefs.map(m => {
     const selected = mode === m.key;
@@ -9756,7 +9752,7 @@ renderLabChannelOptions();
 if __name__ == "__main__":
     import uvicorn
     print("=" * 55)
-    print("  AirWave v0.7.2 已启动")
+    print("  AirWave v0.8.0 已启动")
     print("  Kali 本地:  http://127.0.0.1:8000")
     print("  局域网访问: http://<Kali-IP>:8000")
     print("  公网访问:   路由器映射 8000 端口 -> Kali")

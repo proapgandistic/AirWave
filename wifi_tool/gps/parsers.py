@@ -1,4 +1,4 @@
-"""手机定位协议解析：GPSLogger、OwnTracks、Overland/GeoJSON 和通用表单/JSON。"""
+"""手机定位协议解析：OwnTracks 为主；其余历史报文仅做坐标兼容解析。"""
 
 from __future__ import annotations
 
@@ -138,8 +138,6 @@ def normalize_payloads(data: Any) -> list[Dict[str, Any]]:
         source = str(source)[:32]
         if source == "location":
             source = "owntracks"
-        elif d.get("type") == "Feature" or "locations" in d:
-            source = "overland"
 
         trigger = loc_first(props, ("trigger", "t"))
         if trigger is None:

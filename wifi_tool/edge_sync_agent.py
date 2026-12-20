@@ -24,7 +24,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-AGENT_VERSION = "edge-sync-1.1"
+AGENT_VERSION = "edge-sync-1.2"
 GPS_BATCH = 500
 SCAN_SUFFIX = ".json"
 EXCLUDE_MARKERS = (".live.json", ".tmp")

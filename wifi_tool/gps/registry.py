@@ -258,20 +258,16 @@ class LocationRegistry:
         return self.snapshot()
 
     def snapshot(self) -> Dict[str, Any]:
-        expected_sources = ("owntracks", "gpslogger")
+        expected_sources = ("owntracks",)
         with self.lock:
             now = time.time()
             active, active_source, reason = self.select_active(self.registry, now)
             self.latest_location.clear()
             self.latest_location.update(active)
 
-            keys = list(self.registry.get("sources", {}).keys())
-            for key in expected_sources:
-                if key not in keys:
-                    keys.append(key)
-
+            # 视图只展示白名单内的接入来源；历史/未知来源残留记录不进快照与前端。
             views = []
-            for key in keys:
+            for key in expected_sources:
                 rec = self.registry.get("sources", {}).get(key)
                 if not isinstance(rec, dict):
                     rec = default_source_record(key)

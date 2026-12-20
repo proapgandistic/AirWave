@@ -8,7 +8,7 @@
 
 | 角色 | 设备 / 进程 | 职责 | 不要混淆 |
 |---|---|---|---|
-| 手机 / 浏览器 | OwnTracks、Safari、Chrome 等 | 产生定位样本；浏览器页面通过 `watchPosition` 上报通用轨迹 | GPS 来源不是 Pi 上的 WiFi 扫描 |
+| 手机 / iPhone | OwnTracks（HTTP 或 MQTT/WSS） | 产生定位样本；当前接入组合仅 Pi + iPhone(OwnTracks) | GPS 来源不是 Pi 上的 WiFi 扫描 |
 | Pi Kali 边缘节点 | `field_scan_loop.py`、`airodump-ng`、`edge_sync_agent.py`、`airwave-web.service` | 空口 AP/STA 扫描、本地 Web 页、本地扫描/轨迹缓存、边缘增量同步 | Pi 不是权威中心库；断网时本地缓存，恢复后补传 |
 | FTW Windows 中心 | `center/server.py`、`tls_edge_proxy.py`、`mqtt_bridge.py`、Mosquitto | 中心 SQLite 汇聚、观测页、TLS 公网入口、MQTT/WSS 桥接 | 中心管理主页不通过 `28080` 对公网开放 |
 
@@ -27,15 +27,7 @@ FTW TLS 边缘 :28080（`/mqtt` WebSocket Upgrade）
   --> `airwave_center.db` 与 `gps_runtime/location_samples.db`
 ```
 
-### 2.2 通用浏览器轨迹
-
-```text
-浏览器 `/track?token=<track_token>`
-  -- HTTPS :28080 -->
-FTW TLS 边缘 --> 中心 8010 `/api/location`
-```
-
-### 2.3 旧 Pi 兜底链路
+### 2.2 旧 Pi 兜底链路
 
 旧配置可能把手机发到 Pi `:8000/api/location` 或旧 `:18443` 网关；FTW 链路健康时，Pi 只做无状态转发到中心。新配置应直接使用 FTW `28080` 地址，Pi 转发只用于兼容旧 App 配置。
 
@@ -84,7 +76,7 @@ ssh -i C:\Users\7950x\.ssh\id_ed25519 -p 7024 kali@127.0.0.1
 | 端口 | 绑定 | 角色 | 检查点 |
 |---|---|---|---|
 | `8010` | `0.0.0.0` | 中心 FastAPI 服务；edge token 接口、观测 API | `GET /api/health`；节点状态、扫描批次、GPS 样本 |
-| `28080` | `0.0.0.0` | 公网 TLS 边缘；白名单 `POST /api/location`、`GET /track`、WSS `/mqtt` | 解密后转发到 `8010` 或 `8083`；不暴露中心管理主页 |
+| `28080` | `0.0.0.0` | 公网 TLS 边缘；白名单 `POST /api/location`、WSS `/mqtt` | 解密后转发到 `8010` 或 `8083`；不暴露中心管理主页 |
 | `1883` | `127.0.0.1` | Mosquitto 本机 MQTT，仅供桥接和诊断 | 不对公网开放 |
 | `8083` | `127.0.0.1` | Mosquitto MQTT-over-WebSocket | 仅供 TLS 边缘 WSS 回环转发 |
 | `8883` | `0.0.0.0` | 可选原生 MQTTS 监听；当前公网未映射 | 不要把它当成现有 WSS 主链路 |
@@ -125,8 +117,8 @@ ssh -i C:\Users\7950x\.ssh\id_ed25519 -p 7024 kali@127.0.0.1
 - Pi 在外场热点 IP 是 `172.20.10.x`；家里内网 `192.168.31.75:22` 在外场必然不通。
 - GPS 不来自 WiFi 扫描；扫描目标的坐标是观测时刻的观察者位置。
 - “端口在监听”不等于健康：还需要应用层响应正常、时间戳新鲜、待传队列清零。
-- `28080` 只开放白名单定位/轨迹/WSS，不开放中心管理主页和 edge 管理接口。
+- `28080` 只开放白名单定位/WSS，不开放中心管理主页和 edge 管理接口。
 
 ## 8. 当前部署备注（2026-12-20）
 
-v0.7.2 文件已推送到 Pi，`airwave-edge-sync`、`airwave-field-scan`、`airwave-web` 已重启并 active；中心 GPS 来源为 `owntracks`，扫描/GPS 待传队列均为 0。当前 Pi 已回到家里内网 `192.168.31.75/24`，LAN SSH `22` 可直连；`pi-ssh` FRP 代理在面板为 offline，属内网 hairpin/回连口径，不能据此判断 Pi 离线。`pcap_archive/` 已按批次持久化；临时 `/tmp/wifiscan_*.cap` 仍会被下一轮扫描覆盖，历史包以归档目录为准。
+v0.8.0 观测中心改造完成：地图四底图切换（OSM/高德/Google/百度）、视口保留、RSSI 半径+颜色强度、中心选源按钮联动 Pi；接入组合收敛为 Pi + iPhone(OwnTracks)，Android/GPSLogger/Overland/浏览器轨迹等来源已下线。`airwave-edge-sync`、`airwave-field-scan`、`airwave-web` 服务口径见 §6；中心 GPS 来源为 `owntracks`。当前 Pi 已回到家里内网 `192.168.31.75/24`，LAN SSH `22` 可直连；`pi-ssh` FRP 代理在面板为 offline，属内网 hairpin/回连口径，不能据此判断 Pi 离线。`pcap_archive/` 已按批次持久化；临时 `/tmp/wifiscan_*.cap` 仍会被下一轮扫描覆盖，历史包以归档目录为准。

@@ -201,7 +201,7 @@ async def location_selection_set(request: Request):
     except json.JSONDecodeError:
         raise HTTPException(400, "JSON 解析失败")
     mode = str((body or {}).get("mode") or "priority").strip()
-    allowed = {"priority", "lock:owntracks", "lock:gpslogger"}
+    allowed = {"priority", "lock:owntracks"}
     if mode not in allowed:
         raise HTTPException(400, "不支持的定位选择模式")
 
@@ -361,7 +361,7 @@ async def location_post(request: Request):
         results.append(result)
         item_identity = result.get("identity") or identity
 
-        if not result.get("duplicate") and loc["source"] != "gpslogger":
+        if not result.get("duplicate"):
             runtime.append_location_event(
                 {
                     "remote": client_ip,

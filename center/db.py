@@ -14,13 +14,7 @@ from typing import Any, Dict, List, Optional
 SH_TZ = timezone(timedelta(hours=8))
 
 GPS_SOURCE_PRIORITY = {
-    "manual": 110,
     "owntracks": 100,
-    "overland": 90,
-    "gpslogger": 50,
-    "gpsd": 40,
-    "web": 20,
-    "http": 10,
 }
 SCAN_GPS_MAX_GAP_SEC = 900.0
 SCAN_GPS_MAX_INTERPOLATION_SPAN_SEC = 300.0
@@ -527,9 +521,11 @@ class CenterDB:
             target_ts - SCAN_GPS_MAX_GAP_SEC,
             target_ts + SCAN_GPS_MAX_GAP_SEC,
         ]
-        if source_filter:
+        # 现阶段只接入 OwnTracks；未显式锁定其他源时，扫描批次只在 owntracks 样本里匹配。
+        sample_filter = source_filter or "owntracks"
+        if sample_filter:
             sql += " AND source=?"
-            params.append(source_filter)
+            params.append(sample_filter)
         sql += " ORDER BY device_ts ASC, id ASC"
         rows = conn.execute(sql, params).fetchall()
 

@@ -43,7 +43,7 @@ HOP_BY_HOP = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "AirWaveFieldIngest/0.7.2"
+    server_version = "AirWaveFieldIngest/0.8.0"
 
     def log_message(self, fmt: str, *args) -> None:
         # Never include the query string: it may contain the access token.

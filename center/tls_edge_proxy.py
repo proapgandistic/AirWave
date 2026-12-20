@@ -45,7 +45,7 @@ HOP_BY_HOP = {
 
 
 class LocationProxyHandler(BaseHTTPRequestHandler):
-    server_version = "AirWaveTLSEdge/0.7.2"
+    server_version = "AirWaveTLSEdge/0.8.0"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt: str, *args) -> None:
@@ -167,7 +167,6 @@ class LocationProxyHandler(BaseHTTPRequestHandler):
             "/api/edge/scans",
         }
         allowed_get = {
-            "/track",
             "/api/health",
             "/api/location",
         }

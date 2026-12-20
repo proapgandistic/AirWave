@@ -4,7 +4,7 @@
   <p><strong>WiFi WPA2 安全测试自动化工具</strong></p>
   <p>
     <a href="https://github.com/proapgandistic/AirWave/releases">
-      <img src="https://img.shields.io/badge/release-v0.7.2-blue.svg" alt="Release">
+      <img src="https://img.shields.io/badge/release-v0.8.0-blue.svg" alt="Release">
     </a>
     <a href="https://github.com/proapgandistic/AirWave/blob/master/LICENSE">
       <img src="https://img.shields.io/badge/license-GPLv3-green.svg" alt="License">
@@ -26,7 +26,7 @@
 
 ---
 
-WiFi WPA2 安全测试自动化工具。Kali 树莓派负责扫描抓包，FTW 中心库汇聚 GPS 轨迹、AP/STA 目标事件与边缘状态，Windows GPU 节点负责离线破解，全程在浏览器 Web UI 操作。当前版本 **v0.7.2**。
+WiFi WPA2 安全测试自动化工具。Kali 树莓派负责扫描抓包，FTW 中心库汇聚 GPS 轨迹、AP/STA 目标事件与边缘状态，Windows GPU 节点负责离线破解，全程在浏览器 Web UI 操作。当前版本 **v0.8.0**。
 
 ## 功能特性
 
@@ -41,7 +41,8 @@ WiFi WPA2 安全测试自动化工具。Kali 树莓派负责扫描抓包，FTW �
 ### 中心观测与轨迹匹配
 - FTW 中心库按设备时间戳保存 GPS 样本、定位事件和边缘同步状态，服务端接收时间与设备采集时间分开记录
 - AP / STA 按首见、末见、探测等目标事件独立建表，每个事件带独立时间戳，并按时间窗匹配最近 GPS 位置
-- 观测中心地图提供目标事件图层、AP / 关联 STA / 未关联 STA 筛选、目标弹窗和设备来源状态
+- 观测中心地图提供目标事件图层、AP / 关联 STA / 未关联 STA 筛选、目标弹窗；点位按 RSSI 强度分级着色与半径（强信号绿小圆、弱信号红大圆、无效值灰圈），支持 OSM / 高德 / Google / 百度四底图切换并做坐标偏移修正
+- 观测页提供 GPS 数据源选择（自动优先级 / 锁定 iPhone），选源状态持久化到中心并由 Pi edge-sync 拉取联动；当前接入组合收敛为 Pi + iPhone(OwnTracks)
 - 边缘 agent 增量上传 GPS 样本与扫描批次；断网待传队列重启后继续补传
 - MQTT / WSS 桥接入 OwnTracks 上报，远程命令通道与 HTTP 定位入口分开管理
 
@@ -215,7 +216,7 @@ WiFi WPA2 安全测试自动化工具。Kali 树莓派负责扫描抓包，FTW �
 
 ```text
 ┌──────────────────┐  GPS / OwnTracks MQTT/WSS  ┌────────────────────────────┐
-│ 手机 / 其他终端    │ ──────────────────────────> │ FTW 中心观测中心            │
+│ iPhone(OwnTracks) │ ──────────────────────────> │ FTW 中心观测中心            │
 │ 采集器定位轨迹     │                            │ SQLite · GPS 时序库 · 事件表 │
 └──────────────────┘                            │ FastAPI 观测页 / TLS 边缘   │
                                                 └───────────────┬────────────┘
@@ -331,7 +332,7 @@ AirWave/
 ├── docs/                    # Agent 链路清单、外场截图与补充说明
 ├── center/                  # FTW 中心观测服务、SQLite 入库、TLS 边缘、MQTT 桥、观测页
 │   ├── server.py / db.py / mqtt_bridge.py / tls_edge_proxy.py
-│   ├── web/                 # 观测中心与轨迹接入页
+│   ├── web/                 # 观测中心（多底图地图、RSSI 气泡、选源）
 │   └── vendor/paho/         # 内置 MQTT 客户端依赖
 ├── wifi_tool/               # Pi / Kali 边缘扫描、GPS 包、注入实验室、edge agent
 │   ├── main.py / field_scan_loop.py / edge_sync_agent.py
@@ -346,6 +347,13 @@ AirWave/
 ```
 
 ## 版本历史
+
+### v0.8.0 (2026-12-20)
+- 观测中心地图：新增 OSM / 高德 / Google / 百度四底图右上角切换，按 WGS-84 / GCJ-02 / BD-09 做坐标换算；修复滚轮穿越 UI 面板的层级滚动问题，保留用户手动缩放与平移，自动刷新不再把视口拉回原始边界
+- 目标点位按 RSSI 强度分级：≥-55 dBm 绿/14m、-67~-55 dBm 青/30m、≤-67 dBm 红/58m，无效值归灰圈；外圈为地理半径、内圈为屏幕标记，弹窗附强度徽标；轨迹散点抽稀并默认不绑 tooltip，改善大数量下的卡顿
+- 观测页新增 GPS 数据源选择（自动优先级 / 锁定 iPhone），`POST /api/location/selection` 持久化，Pi edge-sync 每轮拉取中心快照联动
+- 接入组合收敛为 Pi + iPhone(OwnTracks)：下线 Android/GPSLogger、Overland、浏览器/PC 轨迹、USB GNSS、manual/gpsd/http 等来源与 `/track` 接入页；中心查询与选源默认只取 `owntracks`，历史库残留旧来源不进入地图与抢选
+- 中心/边缘/代理版本号、`VERSION`、Web 标题与能力对照表统一为 v0.8.0；edge agent 版本 `edge-sync-1.2`
 
 ### v0.7.2 (2026-12-20)
 - 新增 `docs/AGENT_LINK_CHECKLIST.md`：固定 FRP 控制面、SSH 代理、GPS/OwnTracks/WSS、Pi 扫描边缘同步、中心入库之间的口径与端口检查顺序

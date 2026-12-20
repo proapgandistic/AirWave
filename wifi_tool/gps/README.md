@@ -1,6 +1,6 @@
 # AirWave GPS 模块
 
-本目录是 AirWave 定位接入层，负责多协议接收、来源选择、状态持久化、时序样本归档和 HTTP API。服务仍与主程序同进程、同端口运行，Pi 上仍使用 `python3 main.py` 启动。
+本目录是 AirWave 定位接入层，负责协议接收、来源选择、状态持久化、时序样本归档和 HTTP API。现阶段接入组合收敛为 **Pi + iPhone(OwnTracks)**，选源与快照只维护 `owntracks`；旧的 Android/GPSLogger、Overland、浏览器/web、USB GNSS、manual、gpsd、http 等来源已从优先级与选源集中移除（解析层保留对历史报文的兼容识别，不再进入抢选）。服务仍与主程序同进程、同端口运行，Pi 上仍使用 `python3 main.py` 启动。
 
 ## 文件职责
 
@@ -10,7 +10,7 @@
 | `storage.py` | `last_location.json`、`location_sources.json`、`location_settings.json`、`location_events.jsonl` 的读写、原子替换和旧事件回填。 |
 | `samples.py` | `location_samples.db` SQLite 时序样本库，保存设备采样时间、服务端接收时间、原始报文和去重键；启动时幂等导入旧 JSONL 位置事件。 |
 | `registry.py` | 多来源注册、在线状态、按 GPS 采样时间判断新鲜度、优先级、900 秒跌落、锁定模式、补传乱序保护和状态快照。 |
-| `parsers.py` | GPSLogger、OwnTracks、Overland/GeoJSON、批量数组、表单/查询参数和通用 JSON 的解析与协议识别。 |
+| `parsers.py` | OwnTracks(`_type=location`) 识别，以及批量数组、表单/查询参数和通用 JSON 的解析兼容。 |
 | `service.py` | 进程内唯一 `GPSRuntime` 单例，组合时序库、持久化和来源选择，向扫描模块提供统一入口。 |
 | `router.py` | `/api/location`、`/api/location/samples`、`/api/location/events`、`/api/location/selection`、`/api/location/ingest-settings`、`/api/edge-sync` FastAPI 路由。 |
 
@@ -29,16 +29,16 @@ app.include_router(gps_router)
 - `last_location.json`：当前选中坐标兼容层。
 - `location_sources.json`：各手机/来源独立状态、选择模式、跌落阈值。
 - `location_settings.json`：Pi 本地接入开关等运行设置；`http_ingest_enabled=false` 时拒绝手机直接 POST。
-- `location_events.jsonl`：OwnTracks 位置、状态包、未识别消息和来源切换等事件；GPSLogger 高频成功坐标不写详细文本事件，但会写入 SQLite 样本库。
-- `location_samples.db`：所有来源的有效坐标时序样本，包含 `device_ts`、`received_ts`、延迟、补传标记、设备 ID、精度、触发方式和原始报文；按自然键去重。首次启动新版本时，会把 `location_events.jsonl` 中可解析的历史 `location` 事件幂等导入；GPSLogger 高频点在旧版本未写 JSONL，无法回溯补造。
+- `location_events.jsonl`：OwnTracks 位置、状态包、未识别消息和来源切换等事件。
+- `location_samples.db`：有效坐标时序样本，包含 `device_ts`、`received_ts`、延迟、补传标记、设备 ID、精度、触发方式和原始报文；按自然键去重。首次启动新版本时，会把 `location_events.jsonl` 中可解析的历史 `location` 事件幂等导入。
 
 ## HTTP API
 
-- `POST /api/location`：接收 GPSLogger、OwnTracks、Overland 或通用定位报文。
+- `POST /api/location`：接收 OwnTracks 定位报文（含历史通用 JSON 兼容）。
 - `GET /api/location`：当前激活坐标、选择原因、阈值和全部来源状态。
 - `GET /api/location/samples?start_ts=<epoch>&end_ts=<epoch>&source=owntracks&limit=500&order=asc`：按设备 GPS 时间查询时序样本，`limit` 最大 2000。
 - `GET /api/location/events?limit=20`：最近定位协议事件，`limit` 服务端限制为 1–100。
-- `POST /api/location/selection`：`{"mode":"priority"}`、`{"mode":"lock:owntracks"}` 或 `{"mode":"lock:gpslogger"}`。
+- `POST /api/location/selection`：`{"mode":"priority"}` 或 `{"mode":"lock:owntracks"}`。
 - `GET/POST /api/location/ingest-settings`：读取或设置 Pi 局域网 HTTP 直报开关，POST 报文为 `{"enabled":true|false}`；设置持久化在 `library/location_settings.json`。关闭后 `POST /api/location` 返回 `403`，Pi 只从 FTW 拉取中心快照，不接收手机直接写入。
 - `GET /api/edge-sync`：读取独立边缘同步 agent 的 `library/edge_sync_status.json`，供 GPS 页面展示 FTW 中心内网/外网链路、GPS 游标、待传扫描和最后错误；agent 未安装时返回 `agent_state=not_installed`。
 
@@ -62,10 +62,10 @@ Pi 上由 `airwave-edge-sync.service` 管理。中心服务、观测页和数据
 优先级数值：
 
 ```text
-manual=110, owntracks=100, overland=90, gpslogger=50, gpsd=40, http=10
+owntracks=100
 ```
 
-自动模式优先高优先级来源；新鲜度和跌落判断使用设备 GPS 采样时间 `ts`，服务端接收时间 `received_ts` 只表示报文到达时间。高优先级来源的 GPS 时间超过 `900` 秒且低优先级来源仍在阈值内时，临时使用新鲜低优先级坐标。全部来源过期时保留最高优先级最后已知坐标。`lock:*` 模式在目标来源存在有效坐标时锁定该来源。
+自动模式优先高优先级来源；当前白名单内仅有 `owntracks`。新鲜度和跌落判断使用设备 GPS 采样时间 `ts`，服务端接收时间 `received_ts` 只表示报文到达时间。高优先级来源的 GPS 时间超过 `900` 秒且低优先级来源仍在阈值内时，临时使用新鲜低优先级坐标；当前白名单无低优先级来源时，过期则保留最后已知坐标。`lock:owntracks` 模式在目标来源存在有效坐标时锁定该来源。
 
 设备时间比接收时间旧超过 `900` 秒的报文标记为 `is_backfill=true`；若它比该来源已保存的最新 GPS 点更旧，只进入样本库和事件记录，不覆盖来源卡当前坐标。相同来源、设备、GPS 时间、坐标、精度和触发方式的重试包通过 `dedupe_key` 去重。扫描循环摘要和扫描快照同时保存 `gps_ts` 与 `gps_received_ts`，用于后续按采样时间关联扫描数据。
 

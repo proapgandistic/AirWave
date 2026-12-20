@@ -35,6 +35,9 @@ if WIFI_TOOL.exists():
 from gps import parsers, service as gps_service  # noqa: E402
 from gps.samples import sample_dedupe_key  # noqa: E402
 
+# 现阶段接入组合：Pi + iPhone(OwnTracks)；观测中心默认只展示 OwnTracks 轨迹。
+DEFAULT_GPS_SOURCE = "owntracks"
+
 security = HTTPBasic(auto_error=False)
 app = FastAPI(title="AirWave Observation Center", docs_url="/api/docs", openapi_url="/api/openapi.json")
 db = CenterDB(DB_PATH)
@@ -367,19 +370,12 @@ def index(_: None = Depends(require_browser)) -> HTMLResponse:
     return HTMLResponse(html_path.read_text(encoding="utf-8"))
 
 
-@app.get("/track", response_class=HTMLResponse)
-def track_page(_: None = Depends(require_track_page)) -> HTMLResponse:
-    html_path = WEB_DIR / "track.html"
-    return HTMLResponse(html_path.read_text(encoding="utf-8"))
-
-
 @app.get("/api/config")
 def public_config(_: None = Depends(require_browser)) -> Dict[str, Any]:
     return {
         "lan_url": os.environ.get("AIRWAVE_CENTER_LAN_URL", ""),
         "wan_url": CONFIG.get("wan_url", ""),
         "public_base_url": os.environ.get("AIRWAVE_PUBLIC_BASE_URL", ""),
-        "track_token": CONFIG.get("track_token", ""),
         "server_time": now_ts(),
     }
 
@@ -401,6 +397,8 @@ def gps_samples(
 ) -> Dict[str, Any]:
     if start_ts is None and hours > 0:
         start_ts = now_ts() - max(1.0, float(hours)) * 3600.0
+    if not source:
+        source = DEFAULT_GPS_SOURCE
     samples = db.list_gps(
         node_id=node_id,
         source=source,
@@ -431,6 +429,8 @@ def target_events(
 ) -> Dict[str, Any]:
     if start_ts is None and hours > 0:
         start_ts = now_ts() - max(1.0, float(hours)) * 3600.0
+    if not source:
+        source = DEFAULT_GPS_SOURCE
     events = db.list_target_events(
         node_id=node_id,
         scan_id=scan_id,
@@ -670,7 +670,7 @@ async def phone_location(
         item_identity = result.get("identity") or identity
         sample = result.get("sample") or {}
 
-        if not result.get("duplicate") and loc.get("source") != "gpslogger":
+        if not result.get("duplicate"):
             gps_runtime.append_location_event(
                 {
                     "remote": client_ip,

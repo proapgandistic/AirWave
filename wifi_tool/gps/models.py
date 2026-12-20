@@ -13,24 +13,14 @@ LOCATION_BACKFILL_SEC = LOCATION_FALLBACK_SEC
 # 手机时钟相对服务端明显跑到未来时，只标记时钟异常，不按普通延迟处理。
 LOCATION_CLOCK_FUTURE_SKEW_SEC = 300
 
+# 现阶段接入组合收敛为 Pi + iPhone(OwnTracks)；其余历史来源仅保留解析兼容，
+# 不参与优先级抢选（兜底优先级 0），也不在观测中心展示。
 LOCATION_SOURCE_PRIORITY = {
-    "manual": 110,
     "owntracks": 100,
-    "overland": 90,
-    "gpslogger": 50,
-    "gpsd": 40,
-    "web": 20,
-    "http": 10,
 }
 
 LOCATION_SOURCE_LABELS = {
     "owntracks": "OwnTracks",
-    "overland": "Overland",
-    "gpslogger": "GPSLogger",
-    "gpsd": "USB GNSS",
-    "web": "浏览器/PC",
-    "manual": "手动坐标",
-    "http": "通用 HTTP",
 }
 
 
@@ -85,12 +75,6 @@ def default_source_record(source: str) -> Dict[str, Any]:
 
 def source_display_label(source: str, platform: str = "") -> str:
     base = LOCATION_SOURCE_LABELS.get(source, source or "未知来源")
-    if platform == "iOS":
+    if platform == "iOS" or source == "owntracks":
         return "iPhone / " + base
-    if platform == "Android":
-        return "Android / " + base
-    if source == "owntracks":
-        return "iPhone / " + base
-    if source == "gpslogger":
-        return "Android / " + base
     return base
