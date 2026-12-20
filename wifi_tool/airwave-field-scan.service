@@ -1,0 +1,18 @@
+[Unit]
+Description=AirWave continuous AP/STA field scan batches
+After=network-online.target airwave-edge-sync.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kali
+WorkingDirectory=/home/kali/Desktop/AirWave
+Environment=AIRWAVE_SCAN_DURATION=45
+ExecStart=/usr/bin/python3 /home/kali/Desktop/AirWave/field_scan_loop.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=90
+KillSignal=SIGTERM
+
+[Install]
+WantedBy=multi-user.target

@@ -18,13 +18,13 @@ import posixpath
 import paramiko
 
 CANDIDATE_HOSTS = [h for h in os.environ.get("PI_HOSTS", "").split(",") if h] or [
-    "192.168.31.74",
+    "127.0.0.1",
+    "ftp.hexagonfilm.cn",
     "192.168.31.75",
-    "192.168.118.79",
 ]
 USER = os.environ.get("PI_USER", "kali")
 PASSWORD = os.environ.get("PI_PASS", "")  # 公开仓库不含默认口令；走密钥认证，必要时用 PI_PASS 环境变量
-PORT = int(os.environ.get("PI_PORT", "22"))
+PORT = int(os.environ.get("PI_PORT", "7024"))
 KEY_PATH = os.path.expanduser("~/.ssh/id_ed25519")
 
 REMOTE_APP = "/home/kali/Desktop/AirWave"
@@ -35,6 +35,15 @@ LOCAL_DOWNLOAD = os.path.join(LOCAL_REPO, "downloads")
 
 PUSH_FILES = [
     "main.py",
+    "active_probe.py",
+    "lab_inject.py",
+    "channel_assessment.py",
+    "channel_occupancy.py",
+    "phy_width_test.py",
+    "public_ssids.json",
+    "edge_sync_agent.py",
+    "field_scan_loop.py",
+    "airwave-field-scan.service",
     "requirements.txt",
     "run.sh",
     "airwave-launcher.sh",
@@ -50,6 +59,17 @@ PUSH_FILES = [
 # 仓库根目录文件，也要跟 Pi 运行目录保持一致
 ROOT_FILES = [
     "VERSION",
+]
+
+GPS_FILES = [
+    "__init__.py",
+    "models.py",
+    "parsers.py",
+    "registry.py",
+    "router.py",
+    "samples.py",
+    "service.py",
+    "storage.py",
 ]
 
 FONT_FILES = [
@@ -165,6 +185,15 @@ def cmd_push(host):
             continue
         sftp.put(src, posixpath.join(REMOTE_APP, name))
         sent.append(name)
+    remote_gps = posixpath.join(REMOTE_APP, "gps")
+    ensure_dir(sftp, remote_gps)
+    for name in GPS_FILES:
+        src = os.path.join(LOCAL_SRC, "gps", name)
+        if not os.path.exists(src):
+            print(f"skip (missing gps): {name}")
+            continue
+        sftp.put(src, posixpath.join(remote_gps, name))
+        sent.append("gps/" + name)
     remote_fonts = posixpath.join(REMOTE_APP, "fonts")
     ensure_dir(sftp, remote_fonts)
     for name in FONT_FILES:

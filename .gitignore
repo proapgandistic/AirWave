@@ -1,38 +1,69 @@
 # AirWave .gitignore
 
-# Windows 计算节点 - Hashcat 程序
+# Windows / third-party computing node
 hashcat-6.2.6/
 wordlists/
-*.zip
+*.7z
+*.exe
+*.dll
+*.so
+*.dylib
 
-# 临时文件
-*.tmp
-*.log
-__pycache__/
-*.pyc
+# Temporary / build cache
 _tmp/
 downloads/
+__pycache__/
+*.pyc
+*.pyo
+*.tmp
+*.log
+*.zip
+*.7z
 
-# 配置文件（包含敏感信息）
-config.json
-!config.example.json
-
-# 资产文件（抓包数据）
-assets/
-*.cap
-*.hc22000
-
-# 扫描记录
+# Runtime databases and generated data
+center/center_data/
+center/backups/
+backups/
+field_runs/
 scans/
 library/
+assets/
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+*.cap
+*.hc22000
+*.gpx
+*.csv
 
-# 日志
+# Secrets and local device profiles
+config.json
+!config.example.json
+configs/*.otrc
+configs/*.json
+*.properties
+*.key
+*.pem
+*.p12
+*.p12b
+passwd
+acl
+mqtt/config/
+mqtt/data/
+mqtt/logs/
+mqtt/mosquitto/
+
+# Local logs / screenshots / temp exports
 logs/
-
-# 截图和临时测试文件
 *.jpg
+*.jpeg
 *.pdf
 *.txt.err
 wifi_*out.txt
 *.bat
+
+# Keep project logo and tracked vendor metadata
 !logo.png
+!center/vendor/**
+!center/vendor/**/*

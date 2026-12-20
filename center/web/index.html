@@ -1,0 +1,576 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AirWave 观测中心</title>
+  <link rel="stylesheet" href="https://fastly.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css" />
+  <style>
+    :root {
+      --bg:#07111a; --bg2:#0b1823; --bg3:#102231; --border:#1d3547;
+      --text:#e5f2f8; --text2:#9db6c6; --text3:#637d8f;
+      --cyan:#22d3ee; --green:#22c55e; --yellow:#f59e0b; --red:#ef4444; --blue:#38bdf8;
+    }
+    * { box-sizing:border-box; }
+    body { margin:0; background:radial-gradient(circle at 20% 0,#102a3a 0,#07111a 42%); color:var(--text); font:14px/1.5 system-ui,-apple-system,"Segoe UI","Microsoft YaHei",sans-serif; }
+    header { padding:18px 24px 12px; display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
+    h1 { font-size:20px; margin:0; letter-spacing:.02em; }
+    .sub { color:var(--text3); font-size:12px; }
+    main { padding:0 24px 28px; display:grid; grid-template-columns:390px minmax(0,1fr); gap:14px; align-items:start; }
+    .side-stack { display:flex; flex-direction:column; gap:14px; min-width:0; }
+    .map-card { min-width:0; position:sticky; top:14px; }
+    .card { background:linear-gradient(180deg,rgba(16,34,49,.92),rgba(11,24,35,.92)); border:1px solid var(--border); border-radius:14px; padding:15px; box-shadow:0 12px 32px rgba(0,0,0,.18); }
+    .card h2 { margin:0 0 12px; font-size:14px; display:flex; align-items:center; gap:8px; }
+    .nodes { display:flex; flex-direction:column; gap:10px; }
+    .node { border:1px solid var(--border); background:var(--bg3); border-radius:11px; padding:12px; }
+    .node-title { display:flex; align-items:center; gap:8px; font-weight:700; margin-bottom:8px; }
+    .dot { width:10px; height:10px; border-radius:50%; background:var(--text3); box-shadow:0 0 0 4px rgba(148,163,184,.12); }
+    .kv { display:grid; grid-template-columns:74px 1fr; gap:3px 8px; color:var(--text2); font-size:12px; }
+    .kv b { color:var(--text); font-weight:600; }
+    .source-card { border:1px solid var(--border); background:var(--bg3); border-radius:12px; padding:13px; cursor:pointer; transition:border-color .15s,box-shadow .15s; }
+    .source-card.selected { border-color:var(--cyan); box-shadow:0 0 0 1px rgba(34,211,238,.25),0 10px 26px rgba(0,0,0,.18); }
+    .source-head { display:flex; align-items:center; gap:9px; font-weight:750; margin-bottom:9px; }
+    .source-head .right { margin-left:auto; }
+    .source-coord { font-size:18px; font-weight:750; letter-spacing:.01em; margin:2px 0 5px; }
+    .source-meta { color:var(--text2); font-size:12px; line-height:1.75; }
+    .source-msg { margin-top:7px; padding-top:7px; border-top:1px solid var(--border); color:var(--text3); font-size:11px; line-height:1.7; word-break:break-all; }
+    .selection-note { margin-top:10px; color:var(--text3); font-size:11px; line-height:1.7; }
+    .filters { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
+    select,input,button { background:var(--bg3); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:8px 10px; font-size:12px; }
+    button { cursor:pointer; }
+    button:hover { border-color:var(--cyan); }
+    a.button { display:inline-block; text-decoration:none; color:var(--text); background:var(--bg3); border:1px solid var(--border); border-radius:8px; padding:8px 10px; font-size:12px; }
+    a.button:hover { border-color:var(--cyan); }
+    #map { height:calc(100vh - 154px); min-height:620px; border-radius:12px; overflow:hidden; border:1px solid var(--border); }
+    .leaflet-popup-content-wrapper { background:#0b1823; color:var(--text); border:1px solid var(--border); }
+    .leaflet-popup-tip { background:#0b1823; }
+    .mono { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; }
+    .scan-wrap { grid-column:1/-1; max-height:330px; overflow:auto; }
+    table { width:100%; border-collapse:collapse; font-size:12px; }
+    th,td { padding:8px 9px; border-bottom:1px solid var(--border); text-align:left; white-space:nowrap; }
+    th { color:var(--text3); position:sticky; top:0; background:var(--bg2); z-index:1; }
+    td.wrap { white-space:normal; }
+    .badge { display:inline-block; padding:2px 7px; border-radius:999px; font-size:11px; background:rgba(148,163,184,.15); color:var(--text2); }
+    .ok { color:var(--green); } .warn { color:var(--yellow); } .err { color:var(--red); } .info { color:var(--blue); }
+    @media (max-width:1100px){ main{grid-template-columns:340px minmax(0,1fr);} }
+    @media (max-width:980px){
+      main{grid-template-columns:1fr;}
+      .map-card{position:static;}
+      #map{height:62vh;min-height:420px;}
+    }
+  </style>
+</head>
+<body>
+<header>
+  <h1>AirWave 观测中心 <span style="font-size:13px;font-weight:400;color:var(--text2);font-family:var(--font-code,monospace)">v0.7.0</span></h1>
+  <span class="sub">FTW 汇聚库 · 设备 GPS 时间与服务端接收时间分离 · 每 10 秒刷新</span>
+  <a id="track-link" class="button" target="_blank" rel="noreferrer" style="margin-left:auto;">设备接入链接</a>
+  <span id="server-time" class="sub"></span>
+</header>
+<main>
+  <aside class="side-stack">
+  <section class="card">
+    <h2>GPS 上报源状态</h2>
+    <div id="gps-sources" class="nodes"><div class="sub">加载中…</div></div>
+    <div id="gps-selection" class="selection-note"></div>
+  </section>
+
+  <section class="card">
+    <h2>边缘节点</h2>
+    <div id="nodes" class="nodes"><div class="sub">加载中…</div></div>
+  </section>
+  </aside>
+
+  <section class="card map-card" style="padding:12px;">
+    <div class="filters">
+      <select id="hours">
+        <option value="1">最近 1 小时</option>
+        <option value="6">最近 6 小时</option>
+        <option value="24" selected>最近 24 小时</option>
+        <option value="72">最近 3 天</option>
+      </select>
+      <select id="source">
+        <option value="">全部来源</option>
+        <option value="owntracks">iPhone / OwnTracks</option>
+        <option value="gpslogger">Android / GPSLogger</option>
+        <option value="web">iPhone / PC 浏览器轨迹</option>
+        <option value="overland">Overland</option>
+      </select>
+      <select id="target-type">
+        <option value="">全部 AP/STA 事件</option>
+        <option value="AP">仅 AP</option>
+        <option value="STA_ASSOCIATED">仅已关联 STA</option>
+        <option value="STA_UNASSOCIATED">仅未关联 STA</option>
+      </select>
+      <label class="sub" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+        <input type="checkbox" id="show-targets" checked style="padding:0;" />
+        地图点位
+      </label>
+      <button onclick="refreshAll()">刷新</button>
+      <span id="track-summary" class="sub" style="align-self:center;"></span>
+    </div>
+    <div class="sub" style="margin:-2px 0 8px;">
+      <span style="color:#38bdf8;">●</span> AP/BSSID
+      &nbsp;<span style="color:#22c55e;">●</span> 已关联 STA
+      &nbsp;<span style="color:#f59e0b;">●</span> 未关联 STA
+      &nbsp;·&nbsp; 实心=首见，半透明=末见/单次；点击点位查看 MAC、SSID、时间、RSSI 与 GPS 样本。
+    </div>
+    <div id="map"></div>
+  </section>
+
+  <section class="card scan-wrap">
+    <h2>最近扫描批次</h2>
+    <table>
+      <thead><tr>
+        <th>开始时间</th><th>节点</th><th>扫描 ID</th><th>AP</th><th>STA</th>
+        <th>GPS 来源 / 匹配</th><th>GPS 时间</th><th>时间对齐</th><th>时长</th>
+      </tr></thead>
+      <tbody id="scans"><tr><td colspan="9" class="sub">加载中…</td></tr></tbody>
+    </table>
+  </section>
+</main>
+
+<script src="https://fastly.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const map = L.map('map', { preferCanvas:true }).setView([31.31,121.40], 13);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19, attribution: '&copy; OpenStreetMap contributors'
+}).addTo(map);
+let trackLayer = L.layerGroup().addTo(map);
+let scanLayer = L.layerGroup().addTo(map);
+let targetLayer = L.layerGroup().addTo(map);
+let lastTargetEvents = [];
+requestAnimationFrame(() => map.invalidateSize());
+window.addEventListener('resize', () => map.invalidateSize());
+
+function fmtTs(ts) {
+  if (!ts) return '—';
+  const d = new Date(ts * 1000);
+  return d.toLocaleString('zh-CN', {hour12:false});
+}
+function delayText(sec) {
+  if (sec === null || sec === undefined) return '—';
+  sec = Number(sec);
+  if (sec < 60) return sec.toFixed(1) + 's';
+  if (sec < 3600) return (sec/60).toFixed(1) + 'min';
+  return (sec/3600).toFixed(1) + 'h';
+}
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+const $ = id => document.getElementById(id);
+function ageCn(sec) {
+  if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return '时间未知';
+  sec = Math.max(0, Number(sec));
+  if (sec < 60) return Math.round(sec) + ' 秒前';
+  if (sec < 3600) return Math.floor(sec/60) + ' 分 ' + Math.round(sec%60) + ' 秒前';
+  return Math.floor(sec/3600) + ' 小时 ' + Math.round((sec%3600)/60) + ' 分前';
+}
+function shortId(v, n=10) {
+  v = String(v || '');
+  return v.length > n ? v.slice(0,n) + '…' : (v || '—');
+}
+function sourceReceiving(s) {
+  return Number.isFinite(Number(s.seen_age_sec)) && Number(s.seen_age_sec) <= 30;
+}
+function sourceCoordinateDelayed(s) {
+  return Number.isFinite(Number(s.age_sec)) && Number(s.age_sec) > 900;
+}
+function sourceStatusView(s) {
+  if (s.active || s.status === 'active_live') return {color:'var(--green)', text:s.status_text || '采用中'};
+  if (sourceReceiving(s) && sourceCoordinateDelayed(s)) {
+    return {color:'#a78bfa', text:'报文到达 · 坐标滞后'};
+  }
+  if (s.status === 'stale') return {color:'var(--yellow)', text:s.status_text || '坐标超时'};
+  if (s.status === 'standby' || s.status === 'fresh') return {color:'var(--blue)', text:s.status_text || '待命'};
+  if (s.status === 'disabled' || s.status === 'never') return {color:'var(--text3)', text:s.status_text || '未连接'};
+  return {color:'var(--text3)', text:s.status_text || s.status || '未知'};
+}
+function filterGpsSource(key) {
+  const sel = $('source');
+  if (!key || ![...sel.options].some(o => o.value === key)) return;
+  sel.value = key;
+  refreshAll();
+}
+function renderLocation(loc) {
+  const box = $('gps-sources');
+  if (!box) return;
+  const sources = (loc.sources || []).filter(s => s && (s.lat !== null && s.lon !== null));
+  if (!sources.length) {
+    box.innerHTML = '<div class="sub">中心还没有收到 GPS 来源。</div>';
+  } else {
+    box.innerHTML = sources.map(s => {
+      const st = sourceStatusView(s);
+      const selected = $('source').value === s.key ? ' selected' : '';
+      const coordTime = s.ts ? `${fmtTs(s.ts)} · ${ageCn(s.age_sec)}` : '—';
+      const msgTime = s.received_at || fmtTs(s.received_ts);
+      const receiving = sourceReceiving(s);
+      const delayed = sourceCoordinateDelayed(s) || s.is_backfill || (s.ingest_delay_sec || 0) > 900;
+      const bits = [
+        `±${Math.round(s.accuracy || 0)}m`,
+        s.alt !== null && s.alt !== undefined ? `高度 ${Math.round(s.alt)}m` : '',
+        s.age_sec !== null && s.age_sec !== undefined ? `坐标 ${ageCn(s.age_sec)}` : '',
+        s.seen_age_sec !== null && s.seen_age_sec !== undefined ? `入站 ${ageCn(s.seen_age_sec)}` : ''
+      ].filter(Boolean).join(' · ');
+      const tail = [
+        `type=${esc(s.last_msg_type || 'location')}`,
+        s.last_trigger ? `t=${esc(s.last_trigger)}` : '',
+        s.monitoring_mode !== null && s.monitoring_mode !== undefined && s.monitoring_mode !== '' ? `m=${esc(s.monitoring_mode)}` : ''
+      ].filter(Boolean).join(' · ');
+      const msgBits = [
+        `消息 ${esc(msgTime)}`,
+        `坐标包 ${esc(s.count ?? 0)}`,
+        s.remote ? esc(s.remote) : '',
+        s.tracker_id ? `tid ${esc(s.tracker_id)}` : '',
+        s.device_id ? `dev ${esc(shortId(s.device_id, 12))}` : '',
+        tail
+      ].filter(Boolean).join(' · ');
+      const delayBadge = delayed
+        ? `<span class="badge" style="color:${receiving ? '#c4b5fd' : 'var(--yellow)'};background:${receiving ? 'rgba(167,139,250,.16)' : 'rgba(245,158,11,.14)'}">${receiving ? '旧时间戳流入' : '延迟补传'}</span>`
+        : '';
+      return `<div class="source-card${selected}" data-source="${esc(s.key)}" onclick="filterGpsSource('${esc(s.key)}')" title="点击在地图上筛选该来源">
+        <div class="source-head">
+          <span class="dot" style="background:${st.color};box-shadow:0 0 0 4px ${st.color}22"></span>
+          <span>${esc(s.label || sourceLabels[s.key] || s.key)}</span>
+          <span class="right"><span class="badge" style="color:${st.color}">${esc(st.text)}</span> ${delayBadge}</span>
+        </div>
+        <div class="source-coord mono">${Number(s.lat).toFixed(6)}°, ${Number(s.lon).toFixed(6)}°</div>
+        <div class="source-meta">${esc(bits)}<br>坐标时间 ${esc(coordTime)}</div>
+        <div class="source-msg">${msgBits}</div>
+      </div>`;
+    }).join('');
+  }
+  const note = $('gps-selection');
+  if (note) {
+    const activeLabel = sourceLabels[loc.active_source] || loc.active_source || '—';
+    const delayedLive = sources.find(s => sourceReceiving(s) && sourceCoordinateDelayed(s));
+    let warning = '';
+    if (delayedLive) {
+      const label = delayedLive.label || sourceLabels[delayedLive.key] || delayedLive.key;
+      warning = `<div style="color:#c4b5fd;margin-bottom:8px;line-height:1.7;">${esc(label)} 的 HTTP 报文正在到达，但坐标时间仍落后约 ${ageCn(delayedLive.age_sec)}；服务端只能标记为延迟队列排空或设备定位/系统时钟偏差，不能把旧时间戳当作当前位置。样本已入库并以虚线显示。</div>`;
+    }
+    note.innerHTML = warning + `当前采用：<b style="color:var(--text)">${esc(activeLabel)}</b> · ${esc(loc.selection_reason || '')}<br>高优先级来源坐标时间超时后，中心才会临时采用仍新鲜的低优先级来源；补传点进入轨迹库，但不按当前实时坐标抢选。点击来源卡片可筛选地图。`;
+  }
+}
+function stateClass(ok, disabled) {
+  if (disabled) return 'var(--text3)';
+  return ok ? 'var(--green)' : 'var(--red)';
+}
+
+async function getJson(url) {
+  const r = await fetch(url, {cache:'no-store'});
+  if (!r.ok) throw new Error(url + ' HTTP ' + r.status);
+  return r.json();
+}
+
+function renderNodes(nodes) {
+  const box = document.getElementById('nodes');
+  if (!nodes.length) {
+    box.innerHTML = '<div class="sub">还没有 Pi 节点上报。边缘 agent 启动后会出现在这里。</div>';
+    return;
+  }
+  box.innerHTML = nodes.map(n => {
+    const s = n.status || {};
+    const lan = s.lan || {};
+    const wan = s.wan || {};
+    const syncOk = s.last_success_ts && (!s.last_error || (s.last_success_ts > (s.last_error_ts || 0)));
+    const dot = syncOk ? 'var(--green)' : (s.last_error ? 'var(--yellow)' : 'var(--text3)');
+    return `<div class="node">
+      <div class="node-title"><span class="dot" style="background:${dot};box-shadow:0 0 0 4px ${dot}22"></span>${esc(n.name || n.node_id)}</div>
+      <div class="kv">
+        <span>内网中心</span><b style="color:${stateClass(lan.ok, lan.state==='disabled')}">${lan.state==='disabled'?'未配置':(lan.ok?'可达':'异常')}</b>
+        <span>外网中心</span><b style="color:${stateClass(wan.ok, wan.state==='disabled')}">${wan.state==='disabled'?'未配置':(wan.ok?'可达':'异常')}</b>
+        <span>GPS 游标</span><b class="mono">${esc(s.gps_synced_id || 0)} / ${esc(s.gps_max_id || '?')}</b>
+        <span>待传扫描</span><b>${esc(s.scans_pending ?? '—')}</b>
+        <span>GPS 样本</span><b>${esc(n.gps_count || 0)}</b>
+        <span>扫描批次</span><b>${esc(n.scan_count || 0)}</b>
+        <span>最后成功</span><b>${fmtTs(s.last_success_ts)}</b>
+        <span>最后错误</span><b class="${s.last_error?'warn':''}">${esc(s.last_error || '无')}</b>
+      </div>
+    </div>`;
+  }).join('');
+}
+
+const colors = {owntracks:'#22c55e', gpslogger:'#38bdf8', web:'#f472b6', overland:'#a78bfa', 'phone-direct':'#22d3ee'};
+const sourceLabels = {
+  owntracks:'OwnTracks', gpslogger:'GPSLogger', web:'浏览器/PC', overland:'Overland',
+  http:'通用 HTTP', gpsd:'USB GNSS', manual:'手动坐标'
+};
+function deviceLabel(p) {
+  const rawName = p.raw && (p.raw.device_name || p.raw.name);
+  return rawName || p.device_id || p.tracker_id || '未命名设备';
+}
+function fitMapToLayers() {
+  const bounds = [];
+  const layers = [trackLayer, scanLayer];
+  if ($('show-targets')?.checked) layers.push(targetLayer);
+  layers.forEach(layer => {
+    layer.eachLayer(marker => {
+      if (marker && marker.getLatLng) bounds.push(marker.getLatLng());
+    });
+  });
+  if (bounds.length) map.fitBounds(L.latLngBounds(bounds), {padding:[36,36], maxZoom:16});
+}
+function scanMethodView(s) {
+  const map = {
+    interpolated: ['窗口插值', 'ok'],
+    nearest: ['邻近定位', 'warn'],
+    edge_snapshot: ['边缘快照', 'warn'],
+    edge_untimed: ['无时间快照', 'warn'],
+    edge_stale: ['边缘坐标过期', 'err'],
+    none: ['无匹配', 'err']
+  };
+  return map[s.match_method] || (s.lat != null ? ['已匹配', 'ok'] : ['无匹配', 'err']);
+}
+function fmtSignedGap(sec) {
+  if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return '—';
+  const v = Number(sec);
+  const abs = Math.abs(v);
+  const text = abs >= 60 ? `${(abs / 60).toFixed(1)} 分钟` : `${Math.round(abs)} 秒`;
+  if (v < -0.5) return `${text} 前`;
+  if (v > 0.5) return `后 ${text}`;
+  return '同一时刻';
+}
+function renderTracks(samples) {
+  trackLayer.clearLayers();
+  const groups = new Map();
+  samples.forEach(p => {
+    if (p.lat === null || p.lon === null) return;
+    const key = [p.node_id, p.source, p.device_id || p.tracker_id || ''].join('|');
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(p);
+  });
+
+  for (const [key, pts] of groups) {
+    pts.sort((a,b) => (a.device_ts||0) - (b.device_ts||0));
+    const source = pts[0].source;
+    const color = colors[source] || '#f59e0b';
+    const live = pts.filter(p => !p.is_backfill).map(p => [p.lat,p.lon]);
+    const back = pts.filter(p => p.is_backfill).map(p => [p.lat,p.lon]);
+    if (live.length > 1) {
+      L.polyline(live, {color, weight:4, opacity:.82}).addTo(trackLayer);
+    }
+    if (back.length > 1) {
+      L.polyline(back, {color, weight:2.5, opacity:.58, dashArray:'7 7'}).addTo(trackLayer);
+    }
+    pts.forEach(p => {
+      const fill = color;
+      const marker = L.circleMarker([p.lat,p.lon], {
+        radius: p.is_backfill ? 4 : 5,
+        color: '#06121a', weight:1, fillColor:fill, fillOpacity:p.is_backfill ? .42 : .9
+      });
+      marker.bindPopup(`
+        <b>${esc(deviceLabel(p))}</b> · ${esc(sourceLabels[p.source] || p.source)} ${p.is_backfill?'<span class="badge" style="color:#c4b5fd;background:rgba(167,139,250,.16)">旧时间戳</span>':'<span class="badge ok">新鲜时间戳</span>'}<br>
+        设备：${esc(p.device_id || p.tracker_id || '—')}<br>
+        GPS：${fmtTs(p.device_ts)}<br>
+        中心接收：${fmtTs(p.center_received_ts || p.received_ts)}<br>
+        延迟：${delayText(p.ingest_delay_sec)}<br>
+        ${Number(p.lat).toFixed(6)}, ${Number(p.lon).toFixed(6)} ±${Math.round(p.accuracy||0)}m<br>
+        节点：${esc(p.node_id)}
+      `);
+      marker.addTo(trackLayer);
+    });
+  }
+  fitMapToLayers();
+  document.getElementById('track-summary').textContent = samples.length + ' 个轨迹点；蓝色方框=扫描批次中心匹配位置';
+}
+
+function renderScans(scans) {
+  const tb = document.getElementById('scans');
+  scanLayer.clearLayers();
+  if (!scans.length) {
+    tb.innerHTML = '<tr><td colspan="9" class="sub">暂无扫描批次。</td></tr>';
+    fitMapToLayers();
+    return;
+  }
+  tb.innerHTML = scans.map(s => {
+    const [methodLabel, methodClass] = scanMethodView(s);
+    const detail = s.match || {};
+    const ingestDelay = s.gps_ts && s.gps_received_ts ? s.gps_received_ts - s.gps_ts : null;
+    const startGap = detail.start_delta_sec;
+    const during = detail.during_count;
+    const alignParts = [];
+    if (s.match_delta_sec !== null && s.match_delta_sec !== undefined) {
+      alignParts.push(`中点偏差 ${fmtSignedGap(s.match_delta_sec)}`);
+    }
+    if (startGap !== null && startGap !== undefined) {
+      alignParts.push(`开始${fmtSignedGap(startGap)}`);
+    }
+    if (during !== undefined) {
+      alignParts.push(`窗口内 ${during} 点`);
+    }
+    const alignText = alignParts.join(' · ') || '—';
+    if (s.lat !== null && s.lon !== null) {
+      const marker = L.circleMarker([s.lat, s.lon], {
+        radius: 8,
+        color: '#7dd3fc',
+        weight: 2,
+        fillColor: '#0ea5e9',
+        fillOpacity: .42
+      });
+      marker.bindPopup(`
+        <b>AirWave 扫描批次</b><br>
+        ${esc(s.started_at || fmtTs(s.started_ts))} → ${esc(s.ended_at || fmtTs(s.ended_ts))}<br>
+        节点：${esc(s.node_id)} · AP ${esc(s.ap_count)} / STA ${esc(s.station_count)}<br>
+        匹配：<span class="${methodClass}">${esc(methodLabel)}</span> · ${esc(s.gps_source || s.source || '—')}<br>
+        GPS 设备时间：${fmtTs(s.gps_ts)}<br>
+        扫描中点：${fmtTs(s.match_target_ts)}<br>
+        对齐：${esc(alignText)}<br>
+        上报延迟：${delayText(ingestDelay)}<br>
+        ${Number(s.lat).toFixed(6)}, ${Number(s.lon).toFixed(6)} ±${Math.round(s.accuracy || 0)}m<br>
+        <span class="mono">${esc(s.scan_id)}</span>
+      `);
+      marker.bindTooltip(`${esc(s.started_at || fmtTs(s.started_ts))} · ${esc(methodLabel)}`);
+      marker.addTo(scanLayer);
+    }
+    return `<tr>
+      <td class="mono">${esc(s.started_at || fmtTs(s.started_ts))}</td>
+      <td>${esc(s.node_id)}</td>
+      <td class="mono">${esc(s.scan_id)}</td>
+      <td>${esc(s.ap_count)}</td><td>${esc(s.station_count)}</td>
+      <td>${esc(s.gps_source || '—')}<br><span class="badge ${methodClass}">${esc(methodLabel)}</span></td>
+      <td class="mono">${fmtTs(s.gps_ts)}</td>
+      <td class="wrap">${esc(alignText)}<br><span class="sub">上报 ${delayText(ingestDelay)}</span></td>
+      <td>${esc(s.duration || 0)}s</td>
+    </tr>`;
+  }).join('');
+  fitMapToLayers();
+}
+
+const targetTypeMeta = {
+  AP: {label: 'AP / BSSID', color: '#38bdf8'},
+  STA_ASSOCIATED: {label: '已关联 STA', color: '#22c55e'},
+  STA_UNASSOCIATED: {label: '未关联 STA', color: '#f59e0b'}
+};
+const eventKindMeta = {
+  first_seen: {label: '首次出现', opacity: .78},
+  last_seen: {label: '最后出现', opacity: .42},
+  observed_once: {label: '单次观测', opacity: .62}
+};
+function targetPopupHtml(e) {
+  const typeMeta = targetTypeMeta[e.target_type] || {label: e.target_type, color: '#94a3b8'};
+  const kindMeta = eventKindMeta[e.event_kind] || {label: e.event_kind, opacity: .6};
+  const [methodLabel, methodClass] = scanMethodView(e);
+  const detail = e.gps_detail || {};
+  const fraction = e.gps_fraction ?? detail.fraction;
+  const gpsIds = [e.before_gps_id, e.after_gps_id].filter(v => v !== null && v !== undefined && v !== '');
+  const lines = [
+    `<b style="color:${typeMeta.color}">${esc(typeMeta.label)}</b> · <span class="badge">${esc(kindMeta.label)}</span>`,
+    `<span class="mono">${esc(e.target_mac || '—')}</span>`,
+    e.ssid ? `SSID：${esc(e.ssid)}` : '',
+    e.probed_essids ? `Probe：${esc(e.probed_essids)}` : '',
+    e.related_bssid ? `关联 BSSID：<span class="mono">${esc(e.related_bssid)}</span>` : '',
+    `事件时间：${esc(e.event_time || fmtTs(e.event_ts))}`,
+    e.first_seen_at && e.last_seen_at && e.first_seen_at !== e.last_seen_at
+      ? `首见：${esc(e.first_seen_at)}<br>末见：${esc(e.last_seen_at)}`
+      : '',
+    [
+      e.rssi !== null && e.rssi !== undefined ? `RSSI ${esc(e.rssi)} dBm` : '',
+      e.packets !== null && e.packets !== undefined ? `包数 ${esc(e.packets)}` : '',
+      e.channel ? `信道 ${esc(e.channel)}` : '',
+      e.client_count !== null && e.client_count !== undefined ? `客户端 ${esc(e.client_count)}` : ''
+    ].filter(Boolean).join(' · '),
+    `GPS 匹配：<span class="${methodClass}">${esc(methodLabel)}</span> · ${esc(e.gps_source || '—')}`,
+    e.match_delta_sec !== null && e.match_delta_sec !== undefined
+      ? `时间偏差：${Number(e.match_delta_sec).toFixed(2)}s`
+      : '',
+    gpsIds.length ? `GPS 样本 ID：${gpsIds.map(esc).join(' / ')}` : '',
+    fraction !== null && fraction !== undefined ? `插值比例：${Number(fraction).toFixed(3)}` : '',
+    `${Number(e.lat).toFixed(7)}, ${Number(e.lon).toFixed(7)} ±${Math.round(e.accuracy || 0)}m`,
+    `<span class="mono">${esc(e.scan_id)}</span>`
+  ].filter(Boolean);
+  return lines.join('<br>');
+}
+function renderTargetEvents(events) {
+  lastTargetEvents = Array.isArray(events) ? events : [];
+  targetLayer.clearLayers();
+  if (!$('show-targets').checked) {
+    if (map.hasLayer(targetLayer)) map.removeLayer(targetLayer);
+    return;
+  }
+  targetLayer.addTo(map);
+  const typeFilter = $('target-type').value;
+  lastTargetEvents.forEach(e => {
+    if (e.lat === null || e.lon === null) return;
+    if (typeFilter && e.target_type !== typeFilter) return;
+    const meta = targetTypeMeta[e.target_type] || {color:'#94a3b8'};
+    const kind = eventKindMeta[e.event_kind] || {opacity:.6};
+    const marker = L.circleMarker([e.lat, e.lon], {
+      radius: e.event_kind === 'first_seen' ? 4.3 : 3.5,
+      color: '#06121a',
+      weight: 1,
+      fillColor: meta.color,
+      fillOpacity: kind.opacity
+    });
+    marker.bindPopup(targetPopupHtml(e), {maxWidth: 360});
+    marker.bindTooltip(
+      `${esc(e.event_time || fmtTs(e.event_ts))} · ${esc(meta.label)} · ${esc(e.target_mac || '')}`,
+      {direction:'top', opacity:.92}
+    );
+    marker.addTo(targetLayer);
+  });
+  fitMapToLayers();
+}
+
+async function refreshAll() {
+  try {
+    const hours = document.getElementById('hours').value;
+    const source = document.getElementById('source').value;
+    const [n, g, s, te, l] = await Promise.allSettled([
+      getJson('/api/nodes'),
+      getJson(`/api/gps/samples?hours=${encodeURIComponent(hours)}&source=${encodeURIComponent(source)}&limit=20000`),
+      getJson('/api/scans?limit=100'),
+      getJson(`/api/target-events?hours=${encodeURIComponent(hours)}&source=${encodeURIComponent(source)}&limit=30000`),
+      getJson('/api/location')
+    ]);
+    if (n.status === 'fulfilled') {
+      renderNodes(n.value.nodes || []);
+      document.getElementById('server-time').textContent = '中心时间 ' + fmtTs(n.value.server_time);
+    } else {
+      $('nodes').innerHTML = '<div class="err">节点接口失败：' + esc(n.reason?.message || n.reason) + '</div>';
+    }
+    if (g.status === 'fulfilled') renderTracks(g.value.samples || []);
+    else $('track-summary').textContent = '轨迹加载失败：' + (g.reason?.message || g.reason);
+    if (s.status === 'fulfilled') renderScans(s.value.scans || []);
+    if (te.status === 'fulfilled') renderTargetEvents(te.value.events || []);
+    else renderTargetEvents([]);
+    if (l.status === 'fulfilled') renderLocation(l.value);
+    else $('gps-sources').innerHTML = '<div class="err">GPS 状态接口失败：' + esc(l.reason?.message || l.reason) + '</div>';
+
+    if (g.status === 'fulfilled' || s.status === 'fulfilled' || te.status === 'fulfilled') {
+      const gpsCount = g.status === 'fulfilled' ? (g.value.samples || []).length : 0;
+      const scanCount = s.status === 'fulfilled' ? (s.value.scans || []).length : 0;
+      const eventCount = te.status === 'fulfilled' ? (te.value.count || 0) : 0;
+      const truncated = te.status === 'fulfilled' && te.value.truncated ? '（达到上限）' : '';
+      $('track-summary').textContent =
+        `${gpsCount} 个轨迹点；${scanCount} 个扫描批次；${eventCount} 个 AP/STA 独立时间事件点${truncated}`;
+    }
+  } catch (e) {
+    document.getElementById('nodes').innerHTML = '<div class="err">中心接口失败：' + esc(e.message) + '</div>';
+  }
+}
+document.getElementById('hours').addEventListener('change', refreshAll);
+document.getElementById('source').addEventListener('change', refreshAll);
+document.getElementById('target-type').addEventListener('change', () => {
+  renderTargetEvents(lastTargetEvents);
+  fitMapToLayers(true);
+});
+document.getElementById('show-targets').addEventListener('change', () => {
+  renderTargetEvents(lastTargetEvents);
+  fitMapToLayers(true);
+});
+async function initTrackLink() {
+  try {
+    const cfg = await fetch('/api/config').then(r => r.json());
+    if (!cfg.track_token) return;
+    const base = (cfg.public_base_url || '').replace(/\/$/, '');
+    $('track-link').href = `${base}/track?token=${encodeURIComponent(cfg.track_token)}`;
+  } catch (_) {}
+}
+
+initTrackLink();
+refreshAll();
+setInterval(refreshAll, 10000);
+</script>
+</body>
+</html>
