@@ -4,7 +4,7 @@
   <p><strong>WiFi WPA2 安全测试自动化工具</strong></p>
   <p>
     <a href="https://github.com/proapgandistic/AirWave/releases">
-      <img src="https://img.shields.io/badge/release-v0.7.0-blue.svg" alt="Release">
+      <img src="https://img.shields.io/badge/release-v0.7.1-blue.svg" alt="Release">
     </a>
     <a href="https://github.com/proapgandistic/AirWave/blob/master/LICENSE">
       <img src="https://img.shields.io/badge/license-GPLv3-green.svg" alt="License">
@@ -26,7 +26,7 @@
 
 ---
 
-WiFi WPA2 安全测试自动化工具。Kali 树莓派负责扫描抓包，FTW 中心库汇聚 GPS 轨迹、AP/STA 目标事件与边缘状态，Windows GPU 节点负责离线破解，全程在浏览器 Web UI 操作。当前版本 **v0.7.0**。
+WiFi WPA2 安全测试自动化工具。Kali 树莓派负责扫描抓包，FTW 中心库汇聚 GPS 轨迹、AP/STA 目标事件与边缘状态，Windows GPU 节点负责离线破解，全程在浏览器 Web UI 操作。当前版本 **v0.7.1**。
 
 ## 功能特性
 
@@ -341,6 +341,10 @@ AirWave/
 ```
 
 ## 版本历史
+
+### v0.7.1 (2026-12-20)
+- 连续扫描循环在每轮结束后把 `/tmp/wifiscan_bg-*.cap`、`/tmp/wifiscan_a-*.cap`、`/tmp/wifiscan_tool-*.cap` 复制到 `pcap_archive/<批次时间戳>/`，避免下一轮清理临时包时丢失本轮抓包
+- 归档钩子失败只记录日志，不中断扫描；Pi 通道恢复后随 `pi_sync.py` 同步到边缘设备并重启扫描服务验收
 
 ### v0.7.0 (2026-12-20)
 - 中心库新增目标级 `scan_target_events`：AP、关联 STA、未关联 STA 按首见/末见/探测等事件独立记录时间戳，并按时间窗匹配最近 GPS 位置
